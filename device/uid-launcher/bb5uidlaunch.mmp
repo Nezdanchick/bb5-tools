@@ -1,0 +1,11 @@
+TARGET          bb5uidlaunch.exe
+TARGETTYPE      exe
+UID             0x100039CE 0xE0000BB5
+CAPABILITY      SwEvent
+EPOCSTACKSIZE   0x5000
+
+SOURCEPATH      src
+SOURCE          bb5uidlaunch.cpp
+
+SYSTEMINCLUDE   \epoc32\include
+LIBRARY         euser.lib apgrfx.lib

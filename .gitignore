@@ -1,0 +1,16 @@
+build/
+build.old*
+build.root*
+/bb5-tools
+device/uid-launcher/abld.bat
+device/uid-launcher/makefile
+device/uid-launcher/makefile.*
+device/uid-launcher/*.make
+*.o
+*.pyc
+__pycache__/
+*.log
+*.dmp
+*.rpl
+*.pm
+ramoops_dump.bin
