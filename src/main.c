@@ -21,6 +21,7 @@
 #include "bb5_at.h"
 #include "bb5_obex.h"
 #include "bb5_trk.h"
+#include <ctype.h>
 
 static void print_banner(void)
 {
@@ -43,7 +44,7 @@ static void print_usage(const char *prog)
            "  %s obex --get <remote_path> <local_file>\n"
            "  %s obex --rm <remote_path>\n"
            "  %s obex --ls [remote_path]\n"
-           "  %s install <package.sisx> [--port <path>]\n"
+           "  %s install <package.sisx> [--drive <C|E>] [--port <path>]\n"
            "  %s deploy-linux <zImage> <dtb> <initramfs> [cmdline]\n"
            "  %s reboot [--kexec]\n"
            "  %s disarm\n"
@@ -53,34 +54,13 @@ static void print_usage(const char *prog)
            "Examples:\n"
            "  %s info\n"
            "  %s obex --push build/zImage E:/linux/zImage\n"
-           "  %s install build/package.sisx\n"
+           "  %s install build/package.sisx --drive E\n"
            "  %s logs 0x10005903\n"
            "  %s logs E:\\sys\\bin\\application.exe\n"
            "  %s flash-dump full_nand.dmp all-safe --dead-mode\n\n"
            "Legacy options are also available; use --help for the command list.\n",
            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
-}
-
-static bool readable_path(const char *path)
-{
-    return path && access(path, R_OK) == 0;
-}
-
-static int find_bb5loader_package(char *out, size_t out_size)
-{
-    static const char *candidates[] = {
-        "bb5-loader/build/bb5loader.sisx",
-        "../bb5-loader/build/bb5loader.sisx",
-        "/home/nezdanchick/Projects/nokia/bb5nix/bb5-loader/build/bb5loader.sisx"
-    };
-    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (readable_path(candidates[i]) && strlen(candidates[i]) < out_size) {
-            strcpy(out, candidates[i]);
-            return 0;
-        }
-    }
-    return -1;
 }
 
 typedef struct {
@@ -90,7 +70,8 @@ typedef struct {
 } bb5_app_uid_map_t;
 
 static const bb5_app_uid_map_t kKnownAppUids[] = {
-    { 0xE72F2C8F, "C:\\sys\\bin\\bb5loader.exe",   "bb5loader" },
+    { 0xE72F2C8F, "C:\\sys\\bin\\bb5loader.exe",    "bb5loader" },
+    { 0xE72F2CA0, "E:\\sys\\bin\\bb5loader.exe",    "bb5loader" },
     { 0x10005903, "Z:\\sys\\bin\\clockapp.exe",    "Clock" },
     { 0x100058B3, "Z:\\sys\\bin\\phone.exe",       "Phone" },
     { 0x10005902, "Z:\\sys\\bin\\calendar.exe",    "Calendar" },
@@ -109,54 +90,6 @@ static const bb5_app_uid_map_t kKnownAppUids[] = {
     { 0x101F857A, "Z:\\sys\\bin\\mplayer.exe",     "Music Player" },
     { 0x102072C4, "Z:\\sys\\bin\\videoplayer.exe", "Video Player" },
 };
-
-static int find_uid_launcher_package(char *out, size_t out_size)
-{
-    const char *override = getenv("BB5_TRK_UID_LAUNCHER_SIS");
-    if (override && override[0]) {
-        if (readable_path(override) && strlen(override) < out_size) {
-            strcpy(out, override);
-            return 0;
-        }
-        fprintf(stderr, "[!] BB5_TRK_UID_LAUNCHER_SIS is not readable: %s\n", override);
-        return -1;
-    }
-
-    static const char *candidates[] = {
-        "device/uid-launcher/build/bb5uidlaunch.sisx",
-        "bb5-tools/device/uid-launcher/build/bb5uidlaunch.sisx",
-        "../device/uid-launcher/build/bb5uidlaunch.sisx",
-        "../bb5-tools/device/uid-launcher/build/bb5uidlaunch.sisx",
-        "/usr/local/share/bb5-tools/bb5uidlaunch.sisx",
-        "/home/nezdanchick/Projects/nokia/bb5nix/bb5-tools/device/uid-launcher/build/bb5uidlaunch.sisx"
-    };
-    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (readable_path(candidates[i]) && strlen(candidates[i]) < out_size) {
-            strcpy(out, candidates[i]);
-            return 0;
-        }
-    }
-
-    char executable[PATH_MAX];
-    ssize_t exe_len = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
-    if (exe_len > 0) {
-        executable[exe_len] = '\0';
-        char *slash = strrchr(executable, '/');
-        if (slash) {
-            *slash = '\0';
-            const char *suffixes[] = {
-                "/../share/bb5-tools/bb5uidlaunch.sisx",
-                "/../device/uid-launcher/build/bb5uidlaunch.sisx",
-                "/device/uid-launcher/build/bb5uidlaunch.sisx"
-            };
-            for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
-                int n = snprintf(out, out_size, "%s%s", executable, suffixes[i]);
-                if (n > 0 && (size_t)n < out_size && readable_path(out)) return 0;
-            }
-        }
-    }
-    return -1;
-}
 
 int main(int argc, char *argv[])
 {
@@ -267,43 +200,214 @@ int main(int argc, char *argv[])
     }
 
     /* ================================================================== */
-    /* 2. Subcommand: install                                             */
+    /* Subcommand: cat / pull (via TRK)                                    */
     /* Syntax:                                                            */
-    /*   bb5-tools install <package.sisx> [--port <port>]                 */
+    /*   bb5-tools cat <remote_path> [--port <port>]                      */
+    /*   bb5-tools pull <remote_path> <local_path> [--port <port>]        */
     /* ================================================================== */
-    if (strcmp(argv[1], "install") == 0) {
+    /* Subcommand: cat / pull (download remote file via TRK)              */
+    /* Syntax:                                                            */
+    /*   bb5-tools cat  <remote_path>              [--port <port>]        */
+    /*   bb5-tools pull <remote_path> <local_path> [--port <port>]        */
+    /* ================================================================== */
+    if (strcmp(argv[1], "cat") == 0 || strcmp(argv[1], "pull") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "Usage: %s install <package.sisx> [--port <port>]\n", argv[0]);
+            fprintf(stderr, "Usage: %s %s <remote_path> %s[--port <port>]\n",
+                    argv[0], argv[1], strcmp(argv[1], "pull") == 0 ? "<local_path> " : "");
             return 1;
         }
 
-        const char *sis_path = argv[2];
+        const char *remote_path = argv[2];
+        const char *local_path = (strcmp(argv[1], "cat") == 0) ? "-" : NULL;
         const char *preferred_port = NULL;
-        for (int i = 3; i < argc; i++) {
-            if (strncmp(argv[i], "/dev/", 5) == 0) {
-                preferred_port = argv[i];
-            } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+
+        int arg_idx = 3;
+        if (strcmp(argv[1], "pull") == 0) {
+            if (argc < 4) {
+                fprintf(stderr, "Usage: %s pull <remote_path> <local_path> [--port <port>]\n", argv[0]);
+                return 1;
+            }
+            local_path = argv[3];
+            arg_idx = 4;
+        }
+
+        for (int i = arg_idx; i < argc; i++) {
+            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
                 preferred_port = argv[++i];
             }
+        }
+
+        bb5_trk_t trk;
+        if (bb5_trk_open(&trk, NULL, preferred_port) != 0) {
+            fprintf(stderr, "[!] Failed to open TRK port\n");
+            return 1;
+        }
+        if (bb5_trk_connect(&trk) != 0) {
+            fprintf(stderr, "[!] Failed to connect to TRK\n");
+            bb5_trk_close(&trk);
+            return 1;
+        }
+
+        int res = bb5_trk_download_file(&trk, remote_path, local_path);
+        bb5_trk_close(&trk);
+        return (res == 0) ? 0 : 1;
+    }
+
+    /* ================================================================== */
+    /* Subcommand: push (upload local file via TRK)                       */
+    /* Syntax:                                                            */
+    /*   bb5-tools push <local_path> <remote_path> [--port <port>]        */
+    /* ================================================================== */
+    if (strcmp(argv[1], "push") == 0) {
+        if (argc < 4) {
+            fprintf(stderr, "Usage: %s push <local_path> <remote_path> [--port <port>]\n", argv[0]);
+            return 1;
+        }
+
+        const char *local_path = argv[2];
+        const char *remote_path = argv[3];
+        const char *preferred_port = NULL;
+
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+                preferred_port = argv[++i];
+            }
+        }
+
+        bb5_trk_t trk;
+        if (bb5_trk_open(&trk, NULL, preferred_port) != 0) {
+            fprintf(stderr, "[!] Failed to open TRK port\n");
+            return 1;
+        }
+        if (bb5_trk_connect(&trk) != 0) {
+            fprintf(stderr, "[!] Failed to connect to TRK\n");
+            bb5_trk_close(&trk);
+            return 1;
+        }
+
+        int res = bb5_trk_upload_file(&trk, local_path, remote_path);
+        bb5_trk_close(&trk);
+        return (res == 0) ? 0 : 1;
+    }
+
+    /* ================================================================== */
+    /* Subcommand: peek (read memory via TRK)                             */
+    /* Syntax:                                                            */
+    /*   bb5-tools peek <addr> [len] [--port <port>]                      */
+    /* ================================================================== */
+    if (strcmp(argv[1], "peek") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Usage: %s peek <addr> [len] [--port <port>]\n", argv[0]);
+            return 1;
+        }
+
+        uint32_t addr = (uint32_t)strtoul(argv[2], NULL, 0);
+        uint16_t length = 64;
+        const char *preferred_port = NULL;
+
+        int idx = 3;
+        if (idx < argc && argv[idx][0] != '-') {
+            length = (uint16_t)strtoul(argv[idx++], NULL, 0);
+        }
+
+        for (int i = idx; i < argc; i++) {
+            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+                preferred_port = argv[++i];
+            }
+        }
+
+        bb5_trk_t trk;
+        if (bb5_trk_open(&trk, NULL, preferred_port) != 0 || bb5_trk_connect(&trk) != 0) {
+            fprintf(stderr, "[!] TRK connection failed\n");
+            return 1;
+        }
+
+        uint8_t buf[2048];
+        if (length > sizeof(buf)) length = sizeof(buf);
+        int n = bb5_trk_read_memory(&trk, addr, length, buf);
+        bb5_trk_close(&trk);
+
+        if (n < 0) {
+            fprintf(stderr, "[!] Failed to read memory at 0x%08X\n", addr);
+            return 1;
+        }
+
+        printf("[*] Memory dump at 0x%08X (%d bytes):\n", addr, n);
+        for (int i = 0; i < n; i += 16) {
+            printf("  %08X: ", addr + i);
+            for (int j = 0; j < 16 && (i + j) < n; j++) {
+                printf("%02X ", buf[i + j]);
+            }
+            printf(" | ");
+            for (int j = 0; j < 16 && (i + j) < n; j++) {
+                char c = (char)buf[i + j];
+                putchar((c >= 32 && c <= 126) ? c : '.');
+            }
+            putchar('\n');
+        }
+        return 0;
+    }
+
+    /* ================================================================== */
+    /* 2. Subcommand: install                                             */
+    /* Syntax:                                                            */
+    /*   bb5-tools install <package.sisx> [--drive <C|E>] [--port <port>] */
+    /* ================================================================== */
+    if (strcmp(argv[1], "install") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Usage: %s install <package.sisx> [--drive <C|E>] [--port <port>]\n", argv[0]);
+            return 1;
+        }
+
+        const char *sis_path = NULL;
+        const char *preferred_port = NULL;
+        char target_drive = 'E';
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--drive") == 0 || strcmp(argv[i], "-d") == 0) {
+                if (i + 1 < argc) target_drive = (char)toupper((unsigned char)argv[++i][0]);
+            } else if (strcmp(argv[i], "--port") == 0) {
+                if (i + 1 < argc) preferred_port = argv[++i];
+            } else if (strncmp(argv[i], "/dev/", 5) == 0) {
+                preferred_port = argv[i];
+            } else if (strcasecmp(argv[i], "E") == 0 || strcasecmp(argv[i], "E:") == 0) {
+                target_drive = 'E';
+            } else if (strcasecmp(argv[i], "C") == 0 || strcasecmp(argv[i], "C:") == 0) {
+                target_drive = 'C';
+            } else if (!sis_path) {
+                sis_path = argv[i];
+            }
+        }
+
+        if (!sis_path) {
+            fprintf(stderr, "[!] Error: No SIS/SISX package path specified.\n");
+            return 1;
         }
 
         /* Attempt 1: Native App TRK Silent Installation (Matching Nokia Qt Creator runonphone) */
         bb5_trk_t trk;
         if (bb5_trk_open(&trk, NULL, preferred_port) == 0) {
             if (bb5_trk_connect(&trk) == 0) {
-                int trk_rc = bb5_trk_install_sis(&trk, sis_path);
+                int trk_rc = bb5_trk_install_sis(&trk, sis_path, target_drive);
+                if (trk_rc == 0) {
+                    /* EOpRun launches the loader asynchronously: keep listening
+                       briefly so its RDebug trace and any handover teardown are
+                       captured before the link closes. */
+                    bb5_trk_listen_logs(&trk, 15000);
+                }
                 bb5_trk_close(&trk);
                 return trk_rc;
             }
             bb5_trk_close(&trk);
         }
 
-        /* Attempt 2: OBEX file transfer fallback */
-        printf("[*] App TRK not detected, falling back to USB OBEX installation...\n");
-        if (bb5_usb_connect(&ctx, false) < 0) return 1;
-        int res = bb5_obex_install_sis(&ctx, sis_path);
-        bb5_usb_disconnect(&ctx);
-        return res;
+        if (preferred_port) {
+            fprintf(stderr, "[!] App TRK installation failed on %s. Refusing OBEX fallback to protect CDC-ACM connection.\n", preferred_port);
+            return 1;
+        }
+
+        /* Do NOT touch OBEX automatically - it resets USB interfaces and crashes App TRK on the phone */
+        fprintf(stderr, "[!] App TRK installation failed or TRK not detected.\n");
+        return 1;
     }
 
     /* ================================================================== */
@@ -461,64 +565,29 @@ int main(int argc, char *argv[])
         if (tty_rc == 0) {
             if (bb5_trk_connect(&trk) == 0) {
                 if (target) {
-                    int launch_rc = bb5_trk_launch(&trk, exe_path, launch_args);
-                    if (launch_rc < 0 && uid_requested && app_uid == 0xE72F2C8F) {
-                        /* Check drive E: in case it was installed on memory card */
-                        printf("[*] Trying E:\\sys\\bin\\bb5loader.exe...\n");
-                        exe_path = "E:\\sys\\bin\\bb5loader.exe";
+                    int launch_rc = -1;
+                    if (exe_path) {
                         launch_rc = bb5_trk_launch(&trk, exe_path, launch_args);
-                    }
-                    if (launch_rc < 0 && uid_requested && app_uid == 0xE72F2C8F) {
-                        char sisx_path[PATH_MAX];
-                        if (find_bb5loader_package(sisx_path, sizeof(sisx_path)) == 0) {
-                            printf("[*] 'bb5loader.exe' not running or not found. Auto-installing '%s'...\n",
-                                   sisx_path);
-                            if (bb5_trk_install_sis(&trk, sisx_path) == 0) {
-                                exe_path = "C:\\sys\\bin\\bb5loader.exe";
-                                if (bb5_trk_launch(&trk, exe_path, launch_args) < 0) {
-                                    exe_path = "E:\\sys\\bin\\bb5loader.exe";
-                                    launch_rc = bb5_trk_launch(&trk, exe_path, launch_args);
-                                } else {
-                                    launch_rc = 0;
-                                }
-                            }
-                        } else {
-                            fprintf(stderr, "[!] 'bb5loader.exe' not found on phone and bb5loader.sisx not found locally.\n");
-                        }
-                    } else if (launch_rc < 0 && uid_requested) {
-                        /* If direct launch failed, or bridge was invoked directly: try bb5uidlaunch bridge */
-                        if (strcmp(exe_path, uid_launcher) != 0) {
-                            exe_path = uid_launcher;
-                            snprintf(uid_arg, sizeof(uid_arg), "0x%08X", app_uid);
-                            launch_args = uid_arg;
-                            printf("[*] Direct launch failed, trying AppArc bridge '%s' %s...\n",
-                                   exe_path, launch_args);
-                            launch_rc = bb5_trk_launch(&trk, exe_path, launch_args);
-                        }
-
                         if (launch_rc < 0) {
-                            /* UID launcher bridge is not installed on phone — auto-install it! */
-                            char bridge_sisx[PATH_MAX];
-                            if (find_uid_launcher_package(bridge_sisx, sizeof(bridge_sisx)) == 0) {
-                                printf("[*] AppArc UID bridge not installed on phone. Auto-installing '%s'...\n", bridge_sisx);
-                                if (bb5_trk_install_sis(&trk, bridge_sisx) == 0) {
-                                    printf("[*] Launching AppArc bridge '%s' %s...\n", exe_path, launch_args);
-                                    launch_rc = bb5_trk_launch(&trk, exe_path, launch_args);
-                                }
+                            char alt_path[128];
+                            if (exe_path[0] == 'E' || exe_path[0] == 'e') {
+                                snprintf(alt_path, sizeof(alt_path), "C%s", exe_path + 1);
+                            } else if (exe_path[0] == 'C' || exe_path[0] == 'c') {
+                                snprintf(alt_path, sizeof(alt_path), "E%s", exe_path + 1);
                             } else {
-                                fprintf(stderr, "[!] AppArc bridge '%s' not found on phone and bb5uidlaunch.sisx not found locally.\n",
-                                        exe_path);
+                                alt_path[0] = '\0';
+                            }
+                            if (alt_path[0]) {
+                                printf("[*] Trying alternate path '%s'...\n", alt_path);
+                                launch_rc = bb5_trk_launch(&trk, alt_path, launch_args);
                             }
                         }
                     }
-
                     if (launch_rc < 0) {
-                        fprintf(stderr, "[!] Failed to launch target application (UID 0x%08X).\n", app_uid);
-                        bb5_trk_close(&trk);
-                        return 1;
+                        fprintf(stderr, "[!] Launch via TRK returned error. Proceeding to listen for logs...\n");
                     }
                 }
-                bb5_trk_listen_logs(&trk);
+                bb5_trk_listen_logs(&trk, -1);
                 bb5_trk_close(&trk);
                 return 0;
             }

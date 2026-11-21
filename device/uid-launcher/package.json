@@ -7,7 +7,7 @@
   "files": [
     {
       "src": "build/bb5uidlaunch.exe",
-      "dst": "C:\\sys\\bin\\bb5uidlaunch.exe",
+      "dst": "!:\\sys\\bin\\bb5uidlaunch.exe",
       "executable": true,
       "options": 32768
     }

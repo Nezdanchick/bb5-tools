@@ -32,8 +32,8 @@ $(OBJ_DIR)/startup.o: src/startup.S | $(OBJ_DIR)
 $(OBJ_DIR)/bb5uidlaunch.o: src/bb5uidlaunch.cpp src/symbian_defs.h | $(OBJ_DIR)
 	$(ARM_CXX) -target $(TARGET_TRIPLE) $(ARCH_FLAGS) -nostdlib -fPIC -fno-rtti -fno-exceptions -I src -c "$<" -o "$@"
 
-$(ELF): $(OBJ_DIR)/startup.o $(OBJ_DIR)/bb5uidlaunch.o
-	$(LLD) -e _E32Startup -z max-page-size=4 -shared -Bsymbolic --unresolved-symbols=ignore-all $^ -o "$@"
+$(ELF): $(OBJ_DIR)/startup.o $(OBJ_DIR)/bb5uidlaunch.o src/app.lds
+	$(LLD) -T src/app.lds -e _E32Startup -z max-page-size=4 -shared -Bsymbolic --unresolved-symbols=ignore-all $(OBJ_DIR)/startup.o $(OBJ_DIR)/bb5uidlaunch.o -o "$@"
 
 $(EXE): $(ELF) $(E32_BUILDER)
 	$(PYTHON) "$(E32_BUILDER)" "$<" "$@" --uid3 0xE0000BB6

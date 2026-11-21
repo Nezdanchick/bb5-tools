@@ -23,6 +23,9 @@ _LIT16(KRecorderApp,    "Z:\\sys\\bin\\recorder.exe");
 _LIT16(KMPlayerApp,     "Z:\\sys\\bin\\mplayer.exe");
 _LIT16(KVideoPlayerApp, "Z:\\sys\\bin\\videoplayer.exe");
 _LIT16(KBB5LoaderApp,   "C:\\sys\\bin\\bb5loader.exe");
+_LIT16(KBB5LoaderAppE,  "E:\\sys\\bin\\bb5loader.exe");
+_LIT16(KBB5BootAppE,    "E:\\sys\\bin\\bb5boot.exe");
+_LIT16(KBB5BootAppC,    "C:\\sys\\bin\\bb5boot.exe");
 
 struct AppEntry {
     TUint32 uid;
@@ -31,6 +34,8 @@ struct AppEntry {
 };
 
 static const AppEntry kKnownApps[] = {
+    { 0xE72F2CA0, &KBB5LoaderAppE,  "bb5loader" },
+    { 0xE72F2CA2, &KBB5BootAppE,    "bb5boot" },
     { 0xE72F2C8F, &KBB5LoaderApp,   "bb5loader" },
     { 0x10005903, &KClockApp,        "Clock" },
     { 0x100058B3, &KPhoneApp,        "Phone" },
@@ -97,6 +102,20 @@ extern "C" TInt E32Main() {
 
         RProcess proc;
         TInt err = proc.Create(*targetExe, KEmptyArgs);
+        if (err != KErrNone && (targetUid == 0xE72F2C8F || targetUid == 0xE72F2CA0)) {
+            err = proc.Create(KBB5LoaderAppE, KEmptyArgs);
+            if (err != KErrNone) err = proc.Create(KBB5LoaderApp, KEmptyArgs);
+            if (err != KErrNone) {
+                _LIT16(KBB5LoaderBare, "bb5loader.exe");
+                err = proc.Create(KBB5LoaderBare, KEmptyArgs);
+            }
+        } else if (err != KErrNone && targetUid == 0xE72F2CA2) {
+            err = proc.Create(KBB5BootAppC, KEmptyArgs);
+            if (err != KErrNone) {
+                _LIT16(KBB5BootBare, "bb5boot.exe");
+                err = proc.Create(KBB5BootBare, KEmptyArgs);
+            }
+        }
         if (err == KErrNone) {
             proc.Resume();
             proc.Close();

@@ -8,6 +8,8 @@ SPDX-License-Identifier: GPL-2.0-only
 """
 
 import sys
+import os
+import json
 import struct
 import zlib
 import argparse
@@ -114,9 +116,10 @@ CRC32_TABLE = [
     0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d,
 ]
 
+DEFAULT_EUSER_DLL = "euser{000a0000}[100039e5].dll"
+
 SYMBIAN_IMPORT_ORDINALS = {
-    # EKA2 euser ordinals established during ABI analysis. Builds do not read
-    # or link an SDK/Qt DSO binary.
+    # Default fallbacks
     "_ZN8UserHeap15SetupThreadHeapEiR24SStdEpocThreadCreateInfo": 1360,
     "_ZN4User11InitProcessEv": 585,
     "_ZN4User4ExitEi": 641,
@@ -134,6 +137,74 @@ SYMBIAN_IMPORT_ORDINALS = {
     "_ZN6RDebug6PrintfEPKcz": 915,
     "_ZN6RDebug8RawPrintERK7TDesC16": 916,
 }
+
+SYMBOL_TO_DLL_MAP = {}
+for sym, ord_val in SYMBIAN_IMPORT_ORDINALS.items():
+    SYMBOL_TO_DLL_MAP[sym] = (DEFAULT_EUSER_DLL, ord_val)
+
+def load_abi_database(prefer_kernel=False):
+    global SYMBOL_TO_DLL_MAP, SYMBIAN_IMPORT_ORDINALS
+    abi_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "symbian_abi.json")
+    if os.path.exists(abi_path):
+        try:
+            with open(abi_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if prefer_kernel:
+                dll_prio = {"ekern": 0, "euser": 1, "efsrv": 2, "iscapi": 3}
+            else:
+                dll_prio = {"euser": 0, "efsrv": 1, "iscapi": 2, "ekern": 3}
+            def get_prio(name):
+                for k, v in dll_prio.items():
+                    if name.startswith(k):
+                        return v
+                return 99
+
+            sorted_dlls = sorted(data.keys(), key=get_prio, reverse=True)
+            for dll_name in sorted_dlls:
+                symbols = data[dll_name]
+                for sym, ord_num in symbols.items():
+                    SYMBOL_TO_DLL_MAP[sym] = (dll_name, ord_num)
+                    if dll_name.startswith("euser"):
+                        SYMBIAN_IMPORT_ORDINALS[sym] = ord_num
+            print(f"[*] Loaded Symbian ABI database: {len(SYMBOL_TO_DLL_MAP)} symbols across {len(data)} libraries")
+        except Exception as e:
+            print(f"[!] Warning: Failed to load ABI database '{abi_path}': {e}", file=sys.stderr)
+
+load_abi_database()
+
+def parse_capabilities(val) -> int:
+    if isinstance(val, int):
+        return val
+    val = str(val).strip()
+    if val.lower() == "all":
+        return 0x000FFFFF
+    if val.lower() in ("all-tcb", "trk", "dev", "all_files"):
+        # Symbian development capabilities: all capabilities except TCB (0x01) and DRM (0x40).
+        # This matches MetroTRK (0x000FFFBE) and allows TRK supervisor and self-signed execution.
+        return 0x000FFFBE
+    if val.lower() == "none":
+        return 0
+    try:
+        return int(val, 0)
+    except ValueError:
+        pass
+    caps = 0
+    CAPS_MAP = {
+        "tcb": 1 << 0, "commdd": 1 << 1, "powermgmt": 1 << 2,
+        "multimediadd": 1 << 3, "readdevicedata": 1 << 4, "writedevicedata": 1 << 5,
+        "drm": 1 << 6, "trustedui": 1 << 7, "protserv": 1 << 8,
+        "diskadmin": 1 << 9, "networkcontrol": 1 << 10, "allfiles": 1 << 11,
+        "swevent": 1 << 12, "networkservices": 1 << 13, "localservices": 1 << 14,
+        "readuserdata": 1 << 15, "writeuserdata": 1 << 16, "location": 1 << 17,
+        "surroundingsdd": 1 << 18, "userenvironment": 1 << 19,
+    }
+    for item in val.replace(",", " ").split():
+        item = item.strip().lower()
+        if item in CAPS_MAP:
+            caps |= CAPS_MAP[item]
+        elif item == "all":
+            caps |= 0x000FFFFF
+    return caps
 
 def symbian_crc16(data: bytes, crc: int = 0) -> int:
     for b in data:
@@ -159,6 +230,7 @@ def compute_header_crc32(header_data: bytes) -> int:
 def build_e32_image(code_bytes: bytes,
                     data_bytes: bytes = b"",
                     import_bytes: bytes = b"",
+                    code_reloc_offsets: list = None,
                     dll_ref_count: int = 0,
                     uid1: int = 0x1000007a,     # KExecutableImageUid
                     uid2: int = 0x100039ce,     # KAppUid
@@ -176,27 +248,28 @@ def build_e32_image(code_bytes: bytes,
     header_size = 156   # sizeof(E32ImageHeaderV)
     code_size = len(code_bytes)
     data_size = len(data_bytes)
-
-    # Calculate offsets
     code_offset = header_size
-    data_offset = (code_offset + code_size) if data_size > 0 else 0
-    import_offset = (code_offset + code_size + data_size) if len(import_bytes) > 0 else 0
 
     uid_chk = compute_uid_checksum(uid1, uid2, uid3)
 
     # Flags:
     # Bit 0: DLL flag (1 = DLL/LDD, 0 = EXE)
+    # Bit 1: KImageNoCallEntryPoint (0x02) — always set for EKA2 images
     # Bit 3: ABI = EABI (0x08)
     # Bit 5: Ept = EKA2 (0x20)
     # Bit 24-27: HdrFmt = V (0x02000000)
     # Bit 28: ELF import format (0x10000000)
-    flags = 0x02000028
+    flags = 0x0200002A
     if len(import_bytes) > 0:
         flags |= 0x10000000 # KImageImpFmt_ELF
+
+    relocs = list(code_reloc_offsets or [])
 
     export_table = b""
     export_dir_offset = 0
     export_dir_count = 0
+    code_reloc_offset = 0
+    code_reloc_bytes = b""
 
     if is_dll:
         flags |= 0x01   # KImageDll
@@ -206,11 +279,49 @@ def build_e32_image(code_bytes: bytes,
             pad = b"\x00" * (4 - (len(code_bytes) % 4))
             code_bytes += pad
             code_size = len(code_bytes)
-        # Symbian export table: [0 (or ordinal 0), ordinal_1_address]
-        export_table = struct.pack("<II", 0, entry_point_offset)
+        # Symbian export table: [header (num exports), ordinal_1_address]
+        export_table = struct.pack("<II", export_dir_count, entry_point_offset)
         export_dir_offset = code_offset + len(code_bytes) + 4
         code_bytes = code_bytes + export_table
         code_size = len(code_bytes)
+
+        # Build E32 reloc section for Ordinal 1 export address table entry
+        ord1_reloc_code_offset = export_dir_offset - code_offset
+        relocs.append(ord1_reloc_code_offset)
+
+    data_offset = (code_offset + code_size) if data_size > 0 else 0
+    import_offset = (code_offset + code_size + data_size) if len(import_bytes) > 0 else 0
+
+    if relocs:
+        unique_relocs = sorted(set(relocs))
+        page_blocks = {}
+        for off in unique_relocs:
+            page = off & 0xFFFFF000
+            page_blocks.setdefault(page, []).append(off & 0x0FFF)
+
+        block_bytes = bytearray()
+        total_relocs = 0
+        for page in sorted(page_blocks.keys()):
+            page_entries = sorted(page_blocks[page])
+            num_entries = len(page_entries)
+            total_relocs += num_entries
+            block_size = 8 + 2 * num_entries
+            pad = False
+            if block_size % 4 != 0:
+                block_size += 2
+                pad = True
+            block_bytes.extend(struct.pack("<II", page, block_size))
+            for entry_off in page_entries:
+                entry_val = entry_off | 0x3000  # KInferredRelocType
+                block_bytes.extend(struct.pack("<H", entry_val))
+            if pad:
+                block_bytes.extend(struct.pack("<H", 0))
+
+        code_reloc_bytes = struct.pack("<II", len(block_bytes), total_relocs) + bytes(block_bytes)
+        imp_len = len(import_bytes)
+        if imp_len % 4 != 0:
+            import_bytes += b"\x00" * (4 - (imp_len % 4))
+        code_reloc_offset = code_offset + code_size + data_size + len(import_bytes)
 
     header_fmt = (
         "<"
@@ -220,7 +331,7 @@ def build_e32_image(code_bytes: bytes,
         "I"     # 0x0C: iUidChecksum
         "4s"    # 0x10: iSignature ('EPOC')
         "I"     # 0x14: iHeaderCrc (placeholder)
-        "I"     # 0x18: iModuleVersion (0x00010000 = 1.0)
+        "I"     # 0x18: iModuleVersion (0x000A0000 = 10.0 for Symbian 9.x)
         "I"     # 0x1C: iCompressionType (0 = Uncompressed)
         "I"     # 0x20: iToolsVersion (0x01000000)
         "I"     # 0x24: iTimeLo
@@ -267,7 +378,7 @@ def build_e32_image(code_bytes: bytes,
         uid_chk,
         b"EPOC",
         0,                      # iHeaderCrc placeholder
-        0x00010000,             # iModuleVersion 1.0
+        0x000A0000,             # iModuleVersion 10.0 (Symbian 9.x)
         0,                      # iCompressionType = 0 (Uncompressed)
         0x01000000,             # iToolsVersion
         0,                      # iTimeLo
@@ -289,7 +400,7 @@ def build_e32_image(code_bytes: bytes,
         code_offset,            # iCodeOffset
         data_offset,            # iDataOffset
         import_offset,          # iImportOffset
-        0,                      # iCodeRelocOffset
+        code_reloc_offset,      # iCodeRelocOffset
         0,                      # iDataRelocOffset
         350,                    # iProcessPriority (EPriorityForeground)
         0x2001,                 # iCpuIdentifier (ARMv6)
@@ -308,7 +419,7 @@ def build_e32_image(code_bytes: bytes,
     header_crc = compute_header_crc32(header_raw)
     header_final = header_raw[:20] + struct.pack("<I", header_crc) + header_raw[24:]
 
-    return header_final + code_bytes + data_bytes + import_bytes
+    return header_final + code_bytes + data_bytes + import_bytes + code_reloc_bytes
 
 
 def main():
@@ -320,9 +431,12 @@ def main():
     parser.add_argument("--uid3", type=lambda x: int(x, 0), default=0xE0000BB5, help="UID3 / SID")
     parser.add_argument("--entry", type=lambda x: int(x, 0), default=0, help="Entry point offset")
     parser.add_argument("--ldd", action="store_true", help="Build as Logical Device Driver (.ldd)")
-    parser.add_argument("--caps", type=lambda x: int(x, 0), default=0x00002000, help="Capabilities bitmask (default: 0x00002000 NetworkServices)")
+    parser.add_argument("--caps", type=parse_capabilities, default=0x00002000, help="Capabilities bitmask or keyword: All, All-TCB, None, etc. (default: 0x00002000)")
 
     args = parser.parse_args()
+
+    if args.ldd:
+        load_abi_database(prefer_kernel=True)
 
     with open(args.input, "rb") as f:
         input_data = f.read()
@@ -368,6 +482,7 @@ def main():
         shstrtab = input_data[shstr_off : shstr_off + shstr_sz]
 
         rel_plt_data = None
+        rel_dyn_data = None
         dynsym_data = None
         dynstr_data = None
 
@@ -377,24 +492,45 @@ def main():
             sname = shstrtab[sh_name_idx : shstrtab.find(b"\x00", sh_name_idx)].decode("ascii", errors="ignore")
             if sname == ".rel.plt":
                 rel_plt_data = input_data[sh_offset : sh_offset + sh_size]
+            elif sname == ".rel.dyn":
+                rel_dyn_data = input_data[sh_offset : sh_offset + sh_size]
             elif sname == ".dynsym":
                 dynsym_data = input_data[sh_offset : sh_offset + sh_size]
             elif sname == ".dynstr":
                 dynstr_data = input_data[sh_offset : sh_offset + sh_size]
 
+        code_reloc_offsets = []
+
+        if rel_dyn_data:
+            num_dyn_rels = len(rel_dyn_data) // 8
+            for i in range(num_dyn_rels):
+                r_offset, r_info = struct.unpack_from("<II", rel_dyn_data, i*8)
+                r_type = r_info & 0xFF
+                if r_type in (2, 21, 23): # R_ARM_ABS32, R_ARM_GLOB_DAT, R_ARM_RELATIVE
+                    reloc_offset = r_offset - (first_load_vaddr or 0)
+                    code_reloc_offsets.append(reloc_offset)
+                    print(f"[*] Found code relocation: type {r_type} @ offset 0x{reloc_offset:X}")
+
         if rel_plt_data and dynsym_data and dynstr_data:
             if entry_point == 0:
                 num_syms = len(dynsym_data) // 16
-                for sidx in range(num_syms):
-                    st_name, st_value = struct.unpack_from("<II", dynsym_data, sidx * 16)[:2]
-                    sname = dynstr_data[st_name : dynstr_data.find(b"\x00", st_name)].decode("ascii", errors="ignore")
-                    if sname in ("_E32Startup", "E32Main", "main"):
-                        entry_point = st_value - (first_load_vaddr or 0)
-                        print(f"[*] Found entry point '{sname}' at offset 0x{entry_point:X}")
+                candidate_entry = None
+                for target_sym in ("_E32Startup", "E32Main", "CreateLogicalDevice", "main"):
+                    for sidx in range(num_syms):
+                        st_name, st_value = struct.unpack_from("<II", dynsym_data, sidx * 16)[:2]
+                        sname = dynstr_data[st_name : dynstr_data.find(b"\x00", st_name)].decode("ascii", errors="ignore")
+                        if sname == target_sym:
+                            candidate_entry = (sname, st_value - (first_load_vaddr or 0))
+                            break
+                    if candidate_entry:
                         break
+                if candidate_entry:
+                    entry_point = candidate_entry[1]
+                    print(f"[*] Found entry point '{candidate_entry[0]}' at offset 0x{entry_point:X}")
 
             num_rels = len(rel_plt_data) // 8
-            import_slots = []
+            # dll_name -> list of (iat_slot, ordinal, sym_name)
+            dll_imports = {}
 
             for i in range(num_rels):
                 r_offset, r_info = struct.unpack_from("<II", rel_plt_data, i*8)
@@ -405,38 +541,57 @@ def main():
                     sym_name = dynstr_data[st_name : dynstr_data.find(b"\x00", st_name)].decode("ascii", errors="ignore")
                     # Remove version suffix e.g. @@...
                     base_name = sym_name.split("@@")[0].split("@")[0]
-                    ordinal = SYMBIAN_IMPORT_ORDINALS.get(base_name)
-                    if ordinal is None:
-                        ordinal = SYMBIAN_IMPORT_ORDINALS.get(sym_name)
-                    if ordinal is None:
-                        raise ValueError(f"No built-in EKA2 import ordinal for {base_name}")
+
+                    target = SYMBOL_TO_DLL_MAP.get(base_name) or SYMBOL_TO_DLL_MAP.get(sym_name)
+                    if target is None:
+                        ord_val = SYMBIAN_IMPORT_ORDINALS.get(base_name) or SYMBIAN_IMPORT_ORDINALS.get(sym_name)
+                        if ord_val is not None:
+                            target = (DEFAULT_EUSER_DLL, ord_val)
+                    if target is None:
+                        raise ValueError(f"No built-in EKA2 import ordinal for symbol '{base_name}'")
+
+                    dll_name, ordinal = target
 
                     # Patch IAT slot in code
                     iat_slot = r_offset - (first_load_vaddr or 0)
                     struct.pack_into("<I", code_data, iat_slot, ordinal)
-                    import_slots.append(iat_slot)
-                    print(f"[*] Resolved import: {base_name} -> Ordinal {ordinal} @ IAT 0x{iat_slot:X}")
 
-            if import_slots:
-                dll_name = b"euser{000a0000}[100039e5].dll\x00"
-                if len(dll_name) % 4 != 0:
-                    dll_name += b"\x00" * (4 - (len(dll_name) % 4))
+                    if dll_name not in dll_imports:
+                        dll_imports[dll_name] = []
+                    dll_imports[dll_name].append((iat_slot, ordinal, base_name))
+                    print(f"[*] Resolved import: {base_name} -> {dll_name} Ordinal {ordinal} @ IAT 0x{iat_slot:X}")
 
-                import_header_size = 4
-                import_block_size = 8 + 4 * len(import_slots)
-                dll_name_offset = import_header_size + import_block_size
-                total_import_size = dll_name_offset + len(dll_name)
+            if dll_imports:
+                dll_ref_count = len(dll_imports)
+                import_header_size = 4  # total_import_size (uint32)
+                # Each DLL import block header is 8 bytes (iDllRefOffset, iNumberOfImports) + 4 bytes per slot
+                dll_blocks_size = sum(8 + 4 * len(slots) for slots in dll_imports.values())
+
+                current_name_offset = import_header_size + dll_blocks_size
+                name_offsets = {}
+                padded_names = {}
+
+                for dll_name in dll_imports.keys():
+                    raw_name = dll_name.encode("ascii") + b"\x00"
+                    if len(raw_name) % 4 != 0:
+                        raw_name += b"\x00" * (4 - (len(raw_name) % 4))
+                    padded_names[dll_name] = raw_name
+                    name_offsets[dll_name] = current_name_offset
+                    current_name_offset += len(raw_name)
+
+                total_import_size = current_name_offset
 
                 imp_sec = bytearray()
                 imp_sec.extend(struct.pack("<I", total_import_size))
-                imp_sec.extend(struct.pack("<II", dll_name_offset, len(import_slots)))
-                for slot in import_slots:
-                    imp_sec.extend(struct.pack("<I", slot))
-                imp_sec.extend(dll_name)
+                for dll_name, slots in dll_imports.items():
+                    imp_sec.extend(struct.pack("<II", name_offsets[dll_name], len(slots)))
+                    for slot, ord_num, _ in slots:
+                        imp_sec.extend(struct.pack("<I", slot))
+                for dll_name in dll_imports.keys():
+                    imp_sec.extend(padded_names[dll_name])
 
                 import_bytes = bytes(imp_sec)
-                dll_ref_count = 1
-                print(f"[*] Generated Symbian E32 Import Section: {len(import_bytes)} bytes, 1 DLL ({dll_name.decode('ascii', errors='ignore').rstrip(chr(0))})")
+                print(f"[*] Generated Symbian E32 Import Section: {len(import_bytes)} bytes across {dll_ref_count} DLL(s)")
 
     if args.ldd:
         uid1 = 0x10000079   # KDynamicLibraryUidValue (REQUIRED by Symbian for all DLLs and LDDs)
@@ -448,6 +603,7 @@ def main():
     e32_image = build_e32_image(
         code_bytes=bytes(code_data),
         import_bytes=import_bytes,
+        code_reloc_offsets=code_reloc_offsets,
         dll_ref_count=dll_ref_count,
         uid1=uid1,
         uid2=uid2,

@@ -132,6 +132,27 @@ static void trk_hexdump_raw(const char *prefix, const uint8_t *data, size_t len)
     fputc('\n', stderr);
 }
 
+/* Emit a human-readable breakdown of a decoded TRK reply for troubleshooting.
+   resp is the decoded payload: [command, token, data...]. */
+static void trk_report_reply(const char *where, const uint8_t *resp, int len)
+{
+    if (len < 1) {
+        fprintf(stderr, "[!] %s: no response received (timeout or link dropped).\n", where);
+        return;
+    }
+    fprintf(stderr, "[!] %s: reply opcode=0x%02X (%s)", where, resp[0],
+            len >= 1 ? trk_cmd_name(resp[0]) : "?");
+    if (len >= 2)
+        fprintf(stderr, " token=0x%02X", resp[1]);
+    if (len >= 3)
+        fprintf(stderr, " error=0x%02X (%s)", resp[2], trk_error_name(resp[2]));
+    fprintf(stderr, " len=%d", len);
+    fprintf(stderr, "\n[!] %s: RX:", where);
+    for (int i = 0; i < len; i++)
+        fprintf(stderr, " %02X", resp[i]);
+    fputc('\n', stderr);
+}
+
 /* ========================================================================= */
 /* 1. Framing: SLIP / HDLC with 1-byte complemented checksum (FCS)            */
 /*    Strictly per trkutils.cpp frameMessage() / extractResult()               */
@@ -429,7 +450,7 @@ static int trk_try_connect_framing(bb5_trk_t *trk, bool use_ost)
     if (bb5_trk_send_packet(trk, cmd_ping, sizeof(cmd_ping)) < 0)
         return -1;
 
-    int len = trk_recv_response(trk, 0x00, resp, sizeof(resp), 1200);
+    int len = trk_recv_response(trk, 0x00, resp, sizeof(resp), 2500);
     if (len >= 2) {
         /* Check for AT modem echo */
         if (resp[0] == cmd_ping[0] && resp[1] == cmd_ping[1]) {
@@ -437,38 +458,47 @@ static int trk_try_connect_framing(bb5_trk_t *trk, bool use_ost)
                     trk->tty_path);
             return -2;
         }
-        if (resp[0] == TRK_CMD_REPLY_ACK && resp[1] == 0x00) {
+        if (resp[0] == TRK_CMD_REPLY_ACK) {
             fprintf(stderr, "[+] MetroTRK Ping ACK on %s (%s framing)\n",
                     trk->tty_path, trk->use_ost_framing ? "OST" : "raw HDLC");
-            trk->seq_id = 1;
+            trk->seq_id = (uint8_t)(resp[1] + 1);
+            trk->link_establishment = false;
             return 0;
         }
     }
 
     /* 2. If Ping had no ACK, attempt Connect (0x01, token 0x00) */
     uint8_t cmd_connect[2] = { TRK_CMD_CONNECT, 0x00 };
-    if (bb5_trk_send_packet(trk, cmd_connect, sizeof(cmd_connect)) < 0)
+    if (bb5_trk_send_packet(trk, cmd_connect, sizeof(cmd_connect)) < 0) {
+        trk->link_establishment = false;
         return -1;
+    }
 
     len = trk_recv_response(trk, 0x00, resp, sizeof(resp), 2000);
-    if (len < 2) return -1;
+    if (len < 2) {
+        trk->link_establishment = false;
+        return -1;
+    }
 
     if (resp[0] == cmd_connect[0] && resp[1] == cmd_connect[1]) {
         fprintf(stderr, "[!] Port %s echoed Connect unchanged — AT modem port, skipping.\n",
                 trk->tty_path);
+        trk->link_establishment = false;
         return -2;
     }
 
-    if (resp[0] == TRK_CMD_REPLY_ACK && resp[1] == 0x00) {
+    if (resp[0] == TRK_CMD_REPLY_ACK) {
         uint8_t err = (len >= 3) ? resp[2] : TRK_ERR_NONE;
         if (err == TRK_ERR_NONE) {
             fprintf(stderr, "[+] MetroTRK Connect ACK on %s (%s framing)\n",
                     trk->tty_path, trk->use_ost_framing ? "OST" : "raw HDLC");
-            trk->seq_id = 1;
+            trk->seq_id = (uint8_t)(resp[1] + 1);
+            trk->link_establishment = false;
             return 0;
         }
         fprintf(stderr, "[!] MetroTRK Connect ACK error 0x%02X (%s)\n",
                 err, trk_error_name(err));
+        trk->link_establishment = false;
         return -1;
     }
 
@@ -476,9 +506,11 @@ static int trk_try_connect_framing(bb5_trk_t *trk, bool use_ost)
         uint8_t err = (len >= 3) ? resp[2] : 0xFF;
         fprintf(stderr, "[!] MetroTRK replied NAK: err=0x%02X (%s)\n",
                 err, trk_error_name(err));
+        trk->link_establishment = false;
         return -1;
     }
 
+    trk->link_establishment = false;
     return -1;
 }
 
@@ -522,14 +554,18 @@ static int trk_probe_port(bb5_trk_t *trk, const char *port_path)
     bool is_usb_acm = (strstr(port_path, "ttyACM") != NULL || strstr(port_path, "usb-") != NULL);
     fprintf(stderr, "[*] Trying OST framing (0x01 0x90) on %s...\n", port_path);
     int rc = trk_try_connect_framing(trk, true);
-    if (rc == 0)
+    if (rc == 0) {
+        trk->probing = false;
         return 0;
+    }
 
     if (!is_usb_acm && rc != -2) {
         fprintf(stderr, "[*] OST framing got no ACK; trying raw HDLC (0x7E..0x7E) on %s...\n", port_path);
         rc = trk_try_connect_framing(trk, false);
-        if (rc == 0)
+        if (rc == 0) {
+            trk->probing = false;
             return 0;
+        }
     }
 
     trk->probing = false;
@@ -799,7 +835,36 @@ static int trk_recv_response(bb5_trk_t *trk, uint8_t token, uint8_t *resp,
         bool token_match = len >= 2 && resp[1] == token;
         bool implicit_zero_token = len >= 1 &&
             (resp[0] == TRK_LOCAL_TEXT_TRACE || resp[0] == TRK_LOCAL_DEBUG_OUTPUT) && token == 0;
-        if (resp[0] == TRK_CMD_NOTIFY_STOPPED || resp[0] == TRK_CMD_NOTIFY_EXCEPTION ||
+        if (resp[0] == TRK_LOCAL_TEXT_TRACE) {
+            uint16_t trace_len = len >= 3 ? (uint16_t)((resp[1] << 8) | resp[2]) : 0;
+            if (trace_len + 3 <= (uint16_t)len && trace_len > 8) {
+                size_t text_len = trace_len - 8;
+                printf("[RDebug] %.*s", (int)text_len, (const char *)&resp[11]);
+                if (text_len && resp[10 + text_len] != '\n') putchar('\n');
+                fflush(stdout);
+            }
+        } else if (resp[0] == TRK_LOCAL_DEBUG_OUTPUT) {
+            if (len >= 3) {
+                uint16_t mux = (uint16_t)((resp[1] << 8) | resp[2]);
+                printf("[OST 0x%04X] %.*s", mux, len - 3, (const char *)&resp[3]);
+                if (len > 3 && resp[len - 1] != '\n') putchar('\n');
+                fflush(stdout);
+            }
+        } else if (resp[0] == TRK_CMD_WRITE_FILE || resp[0] == 0xD1) {
+            if (len >= 7) {
+                uint16_t str_len = (uint16_t)((resp[5] << 8) | resp[6]);
+                if (len >= 7 + str_len) {
+                    printf("[RDebug] %.*s", str_len, (const char *)&resp[7]);
+                    if (str_len > 0 && resp[7 + str_len - 1] != '\n') printf("\n");
+                    fflush(stdout);
+                }
+            } else if (len >= 3) {
+                printf("[RDebug] %.*s\n", len - 3, (const char *)&resp[2]);
+                fflush(stdout);
+            }
+            uint8_t ack_payload[3] = { TRK_CMD_REPLY_ACK, resp[1], TRK_ERR_NONE };
+            bb5_trk_send_packet(trk, ack_payload, sizeof(ack_payload));
+        } else if (resp[0] == TRK_CMD_NOTIFY_STOPPED || resp[0] == TRK_CMD_NOTIFY_EXCEPTION ||
             resp[0] == TRK_CMD_NOTIFY_INTERNAL_ERROR) {
             uint8_t ack[] = { TRK_CMD_REPLY_ACK, resp[1], TRK_ERR_NONE };
             (void)bb5_trk_send_packet(trk, ack, sizeof(ack));
@@ -840,10 +905,15 @@ int bb5_trk_connect(bb5_trk_t *trk)
         uint8_t token = trk->seq_id++;
         uint8_t request[2] = { commands[c], token };
         if (bb5_trk_send_packet(trk, request, sizeof(request)) < 0) return -1;
-        int len = trk_recv_response(trk, token, resp, sizeof(resp), 3000);
+        int len = trk_recv_response(trk, token, resp, sizeof(resp), 8000);
         if (len < 2 || resp[1] != token) {
             fprintf(stderr, "[!] TRK command 0x%02X (%s) failed or timed out\n",
                     request[0], trk_cmd_name(request[0]));
+            if (commands[c] == TRK_CMD_DISCONNECT) {
+                /* Disconnect is best-effort: a stale/missing session may not
+                   ACK it. Continue the handshake rather than aborting. */
+                continue;
+            }
             return -1;
         }
         uint8_t error = trk_result_error_code(resp, len);
@@ -931,6 +1001,12 @@ int bb5_trk_upload_file(bb5_trk_t *trk, const char *local_path, const char *remo
     long file_size = ftell(fp);
     fseek(fp, 0, SEEK_SET);
 
+    /* Mute packet hex dumps during file upload */
+    int saved_verbose = trk->verbose;
+    bool saved_probing = trk->probing;
+    trk->verbose = 0;
+    trk->probing = false;
+
     printf("[*] Uploading '%s' (%ld bytes) -> '%s' via TRK...\n", local_path, file_size, remote_path);
 
     /* 1. Open remote file for writing (Mode 0x0A = kDSFileOpenWrite | kDSFileOpenBinary) */
@@ -955,7 +1031,7 @@ int bb5_trk_upload_file(bb5_trk_t *trk, const char *local_path, const char *remo
     uint8_t resp[TRK_MAX_PAYLOAD];
     int len = trk_recv_response(trk, open_token, resp, sizeof(resp), 3000);
     if (len < 8 || resp[0] != TRK_CMD_REPLY_ACK || resp[2] != TRK_ERR_NONE) {
-        fprintf(stderr, "[!] TrkOpenFile failed (error 0x%02X)\n", (len >= 3) ? resp[2] : 0xFF);
+        trk_report_reply("TrkOpenFile", resp, len);
         fclose(fp);
         return -1;
     }
@@ -966,8 +1042,15 @@ int bb5_trk_upload_file(bb5_trk_t *trk, const char *local_path, const char *remo
                                  ((uint32_t)resp[6] << 8)  |
                                  (uint32_t)resp[7]);
 
-    /* 2. Write file in 2048-byte chunks */
-    uint8_t chunk[2048];
+    /* Diagnostic: log the raw open ACK so the handle offset can be verified
+       against the TRK variant if a later WriteFile is rejected. */
+    fprintf(stderr, "[*] TrkOpenFile ACK handle=0x%08X raw:", handle);
+    for (int i = 0; i < (len < 16 ? len : 16); i++)
+        fprintf(stderr, " %02X", resp[i]);
+    fputc('\n', stderr);
+
+    /* 2. Write file in 1024-byte chunks (fits comfortably within TRK OST MTU) */
+    uint8_t chunk[1024];
     long uploaded = 0;
 
     while (uploaded < file_size) {
@@ -1003,17 +1086,17 @@ int bb5_trk_upload_file(bb5_trk_t *trk, const char *local_path, const char *remo
             return -1;
         }
 
-        len = trk_recv_response(trk, write_token, resp, sizeof(resp), 2000);
+        len = trk_recv_response(trk, write_token, resp, sizeof(resp), 15000);
         if (len < 3 || resp[0] != TRK_CMD_REPLY_ACK || resp[2] != TRK_ERR_NONE) {
-            fprintf(stderr, "\n[!] TrkWriteFile chunk failed (error 0x%02X)\n", (len >= 3) ? resp[2] : 0xFF);
+            trk_report_reply("TrkWriteFile", resp, len);
             trk_close_file(trk, handle);
             fclose(fp);
             return -1;
         }
 
         uploaded += r;
-        int pct = (int)((uploaded * 100) / file_size);
-        printf("\r[*] Upload progress: %d%% (%ld / %ld bytes)", pct, uploaded, file_size);
+        int pct = file_size > 0 ? (int)((uploaded * 100) / file_size) : 100;
+        printf("\r[*] Upload progress: %3d%%", pct);
         fflush(stdout);
     }
     printf("\n");
@@ -1022,10 +1105,216 @@ int bb5_trk_upload_file(bb5_trk_t *trk, const char *local_path, const char *remo
     /* 3. Close remote file */
     if (trk_close_file(trk, handle) < 0) {
         fprintf(stderr, "[!] TRK CloseFile failed\n");
+        trk->verbose = saved_verbose;
+        trk->probing = saved_probing;
         return -1;
     }
 
+    trk->verbose = saved_verbose;
+    trk->probing = saved_probing;
     printf("[+] Remote file upload complete!\n");
+    return 0;
+}
+
+/*
+ * Downloads a remote file from the Symbian filesystem via TRK File I/O
+ * (TrkOpenFile 0x4A, TrkReadFile 0x49, TrkCloseFile 0x4B).
+ * If local_path is "-", output is written directly to stdout.
+ */
+int bb5_trk_download_file(bb5_trk_t *trk, const char *remote_path, const char *local_path)
+{
+    if (!trk || !remote_path || !local_path) return -1;
+
+    size_t remote_len = strlen(remote_path);
+    uint8_t open_pkt[512];
+    size_t oidx = 0;
+    open_pkt[oidx++] = TRK_CMD_OPEN_FILE;  /* 0x4A */
+    uint8_t open_token = trk->seq_id++;
+    open_pkt[oidx++] = open_token;
+    open_pkt[oidx++] = 0x09;               /* Mode: Read | Binary */
+    open_pkt[oidx++] = (uint8_t)((remote_len >> 8) & 0xFF);
+    open_pkt[oidx++] = (uint8_t)(remote_len & 0xFF);
+    memcpy(&open_pkt[oidx], remote_path, remote_len);
+    oidx += remote_len;
+
+    if (bb5_trk_send_packet(trk, open_pkt, oidx) < 0) {
+        fprintf(stderr, "[!] Failed to send TrkOpenFile\n");
+        return -1;
+    }
+
+    uint8_t resp[TRK_MAX_PAYLOAD];
+    int len = trk_recv_response(trk, open_token, resp, sizeof(resp), 3000);
+    if (len < 8 || resp[0] != TRK_CMD_REPLY_ACK || resp[2] != TRK_ERR_NONE) {
+        fprintf(stderr, "[!] TrkOpenFile failed for '%s' (error 0x%02X)\n", remote_path, (len >= 3) ? resp[2] : 0xFF);
+        return -1;
+    }
+
+    uint32_t handle = (uint32_t)(((uint32_t)resp[4] << 24) |
+                                 ((uint32_t)resp[5] << 16) |
+                                 ((uint32_t)resp[6] << 8)  |
+                                 (uint32_t)resp[7]);
+
+    bool to_stdout = (strcmp(local_path, "-") == 0);
+    FILE *fp = to_stdout ? stdout : fopen(local_path, "wb");
+    if (!fp) {
+        fprintf(stderr, "[!] Cannot open local destination file '%s': %s\n", local_path, strerror(errno));
+        trk_close_file(trk, handle);
+        return -1;
+    }
+
+    long total_read = 0;
+    while (1) {
+        uint8_t rd_pkt[16];
+        size_t ridx = 0;
+        rd_pkt[ridx++] = TRK_CMD_READ_FILE_CHUNK; /* 0x49 */
+        uint8_t rd_token = trk->seq_id++;
+        rd_pkt[ridx++] = rd_token;
+        rd_pkt[ridx++] = (uint8_t)((handle >> 24) & 0xFF);
+        rd_pkt[ridx++] = (uint8_t)((handle >> 16) & 0xFF);
+        rd_pkt[ridx++] = (uint8_t)((handle >> 8) & 0xFF);
+        rd_pkt[ridx++] = (uint8_t)(handle & 0xFF);
+        uint16_t req_len = 1024;
+        rd_pkt[ridx++] = (uint8_t)((req_len >> 8) & 0xFF);
+        rd_pkt[ridx++] = (uint8_t)(req_len & 0xFF);
+
+        if (bb5_trk_send_packet(trk, rd_pkt, ridx) < 0) {
+            fprintf(stderr, "[!] TrkReadFile failed during send\n");
+            break;
+        }
+
+        len = trk_recv_response(trk, rd_token, resp, sizeof(resp), 3000);
+        if (len < 6 || resp[0] != TRK_CMD_REPLY_ACK || resp[2] != TRK_ERR_NONE) {
+            /* EOF or read error */
+            if (total_read == 0) {
+                fprintf(stderr, "[*] TrkReadFile first reply len=%d raw:", len);
+                for (int i = 0; i < (len < 32 ? len : 32); i++) fprintf(stderr, " %02X", resp[i]);
+                fputc('\n', stderr);
+            }
+            break;
+        }
+
+        /* ReadFileChunk ACK layout: [0x80][token][err][pad][len:2 BE][data...] */
+        uint16_t bytes_read = (uint16_t)(((uint16_t)resp[4] << 8) | resp[5]);
+        if (bytes_read == 0) {
+            break; /* Clean EOF */
+        }
+
+        size_t payload_bytes = (len > 6) ? (size_t)(len - 6) : 0;
+        if (payload_bytes > bytes_read) payload_bytes = bytes_read;
+        if (payload_bytes > 0) {
+            fwrite(&resp[6], 1, payload_bytes, fp);
+            total_read += payload_bytes;
+        }
+        if (payload_bytes < req_len) {
+            break; /* Short read = EOF */
+        }
+    }
+
+    if (!to_stdout) {
+        fclose(fp);
+        printf("[+] Downloaded %ld bytes from '%s' -> '%s'\n", total_read, remote_path, local_path);
+    } else {
+        fflush(stdout);
+    }
+
+    trk_close_file(trk, handle);
+    return 0;
+}
+
+/*
+ * Reads memory from the target device via TRK (kDSReadMemory 0x10).
+ * Request format: [0x10, token, options(1), length(2), addr(4), pid(4), tid(4)] (17 bytes total)
+ * Returns number of bytes read, or -1 on error.
+ */
+int bb5_trk_read_memory(bb5_trk_t *trk, uint32_t addr, uint16_t length, uint8_t *out_data)
+{
+    if (!trk || !out_data || length == 0) return -1;
+    if (length > 2048) length = 2048;
+
+    uint8_t pkt[32];
+    size_t idx = 0;
+    pkt[idx++] = TRK_CMD_READ_MEMORY; /* 0x10 */
+    uint8_t token = trk->seq_id++;
+    pkt[idx++] = token;
+    pkt[idx++] = 0x08; /* Options: 0x08 (DS_MSG_MEMORY_USERVIEW) */
+    pkt[idx++] = (uint8_t)((length >> 8) & 0xFF);
+    pkt[idx++] = (uint8_t)(length & 0xFF);
+    pkt[idx++] = (uint8_t)((addr >> 24) & 0xFF);
+    pkt[idx++] = (uint8_t)((addr >> 16) & 0xFF);
+    pkt[idx++] = (uint8_t)((addr >> 8) & 0xFF);
+    pkt[idx++] = (uint8_t)(addr & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 24) & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 16) & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 8) & 0xFF);
+    pkt[idx++] = (uint8_t)(trk->active_pid & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 24) & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 16) & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 8) & 0xFF);
+    pkt[idx++] = (uint8_t)(trk->active_tid & 0xFF);
+
+    if (bb5_trk_send_packet(trk, pkt, idx) < 0) return -1;
+
+    uint8_t resp[TRK_MAX_PAYLOAD];
+    int len = trk_recv_response(trk, token, resp, sizeof(resp), 3000);
+    if (len < 5 || resp[0] != TRK_CMD_REPLY_ACK || resp[2] != TRK_ERR_NONE) {
+        if (len >= 3) {
+            fprintf(stderr, "[!] TRK ReadMemory failed: error 0x%02X (%s)\n",
+                    resp[2], trk_error_name(resp[2]));
+        }
+        return -1;
+    }
+
+    uint16_t resp_len = (uint16_t)((resp[3] << 8) | resp[4]);
+    if (resp_len > length) resp_len = length;
+    if ((int)(5 + resp_len) > len) resp_len = (uint16_t)(len > 5 ? (len - 5) : 0);
+    memcpy(out_data, &resp[5], resp_len);
+    return (int)resp_len;
+}
+
+/*
+ * Writes memory on the target device via TRK (kDSWriteMemory 0x11).
+ * Request format: [0x11, token, options(1), length(2), addr(4), pid(4), tid(4), data...]
+ * Returns 0 on success, or -1 on error.
+ */
+int bb5_trk_write_memory(bb5_trk_t *trk, uint32_t addr, uint16_t length, const uint8_t *in_data)
+{
+    if (!trk || !in_data || length == 0) return -1;
+    if (length > 2048) length = 2048;
+
+    uint8_t pkt[TRK_MAX_PAYLOAD];
+    size_t idx = 0;
+    pkt[idx++] = TRK_CMD_WRITE_MEMORY; /* 0x11 */
+    uint8_t token = trk->seq_id++;
+    pkt[idx++] = token;
+    pkt[idx++] = 0x08; /* Options: 0x08 (DS_MSG_MEMORY_USERVIEW) */
+    pkt[idx++] = (uint8_t)((length >> 8) & 0xFF);
+    pkt[idx++] = (uint8_t)(length & 0xFF);
+    pkt[idx++] = (uint8_t)((addr >> 24) & 0xFF);
+    pkt[idx++] = (uint8_t)((addr >> 16) & 0xFF);
+    pkt[idx++] = (uint8_t)((addr >> 8) & 0xFF);
+    pkt[idx++] = (uint8_t)(addr & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 24) & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 16) & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 8) & 0xFF);
+    pkt[idx++] = (uint8_t)(trk->active_pid & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 24) & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 16) & 0xFF);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 8) & 0xFF);
+    pkt[idx++] = (uint8_t)(trk->active_tid & 0xFF);
+    memcpy(&pkt[idx], in_data, length);
+    idx += length;
+
+    if (bb5_trk_send_packet(trk, pkt, idx) < 0) return -1;
+
+    uint8_t resp[TRK_MAX_PAYLOAD];
+    int len = trk_recv_response(trk, token, resp, sizeof(resp), 3000);
+    if (len < 3 || resp[0] != TRK_CMD_REPLY_ACK || resp[2] != TRK_ERR_NONE) {
+        if (len >= 3) {
+            fprintf(stderr, "[!] TRK WriteMemory failed: error 0x%02X (%s)\n",
+                    resp[2], trk_error_name(resp[2]));
+        }
+        return -1;
+    }
     return 0;
 }
 
@@ -1087,32 +1376,60 @@ int bb5_trk_remote_file_exists(bb5_trk_t *trk, const char *remote_path)
  * Installs a SIS/SISX package silently on phone via TRK
  * (Uploads to C:\data\testtemp.sis then executes TrkInstallFile 0x4D).
  */
-int bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path)
+int bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path, char target_drive)
 {
-    /* Check resolved path */
-    char resolved[512];
-    strncpy(resolved, sis_path, sizeof(resolved) - 1);
-    resolved[sizeof(resolved) - 1] = '\0';
+    char remote_path_buf[512];
+    const char *remote_temp = NULL;
 
-    if (access(resolved, F_OK) != 0) {
-        fprintf(stderr, "[!] Package file not found: %s\n", sis_path);
-        return -1;
+    char drv = (target_drive == 'e' || target_drive == 'E') ? 'E' : 'C';
+
+    /* If the path looks like a Symbian drive path (e.g. E:/path or C:\path), use directly */
+    if (sis_path && sis_path[0] && sis_path[1] == ':') {
+        strncpy(remote_path_buf, sis_path, sizeof(remote_path_buf) - 1);
+        remote_path_buf[sizeof(remote_path_buf) - 1] = '\0';
+        for (char *p = remote_path_buf; *p; p++) {
+            if (*p == '/') *p = '\\';
+        }
+        remote_temp = remote_path_buf;
+        printf("[*] Using existing remote package on phone: '%s'\n", remote_temp);
+    } else {
+        /* Local file path: upload to temporary remote location first */
+        char resolved[512];
+        strncpy(resolved, sis_path, sizeof(resolved) - 1);
+        resolved[sizeof(resolved) - 1] = '\0';
+
+        if (access(resolved, F_OK) != 0) {
+            fprintf(stderr, "[!] Package file not found: %s\n", sis_path);
+            return -1;
+        }
+
+        /* Always try standard staging location c:\data\testtemp.sis first (matches Qt Creator) */
+        remote_temp = "c:\\data\\testtemp.sis";
+        if (bb5_trk_upload_file(trk, resolved, remote_temp) < 0) {
+            printf("[*] 'c:\\data\\testtemp.sis' upload failed; trying 'e:\\testtemp.sis' (MicroSD)...\n");
+            remote_temp = "e:\\testtemp.sis";
+            if (bb5_trk_upload_file(trk, resolved, remote_temp) < 0) {
+                fprintf(stderr,
+                        "[i] Upload failed for both C: and E:. If the reply above says\n"
+                        "    'no response (timeout or link dropped)', the TRK USB link is unstable.\n"
+                        "    Reconnect the phone, reopen App TRK and press Options > Connect, then retry.\n");
+                return -1;
+            }
+        }
     }
 
-    const char *remote_temp = "c:\\data\\testtemp.sis";
-    if (bb5_trk_upload_file(trk, resolved, remote_temp) < 0) {
-        return -1;
-    }
+    printf("[*] Triggering silent background installation to drive %c: via TRK (kDSInstallFile 0x4D)...\n", drv);
 
-    printf("[*] Triggering silent background installation via TRK (kDSInstallFile 0x4D)...\n");
+    trk->verbose = 0;
+    trk->probing = false;
 
-    /* TrkInstallFile 0x4D wire format: Drive byte 'C', uint16 length, path */
+    /* TrkInstallFile 0x4D wire format: Drive byte 'C'/'E', uint16 length, path */
     size_t rlen = strlen(remote_temp);
     uint8_t pkt[256];
     size_t idx = 0;
     pkt[idx++] = TRK_CMD_INSTALL_SILENT; /* 0x4D */
     pkt[idx++] = trk->seq_id++;
-    pkt[idx++] = 'C';                    /* Drive letter */
+    pkt[idx++] = drv; /* Target Drive letter */
     pkt[idx++] = (uint8_t)((rlen >> 8) & 0xFF);
     pkt[idx++] = (uint8_t)(rlen & 0xFF);
     memcpy(&pkt[idx], remote_temp, rlen);
@@ -1134,7 +1451,17 @@ int bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path)
     }
 
     if (resp[2] != TRK_ERR_NONE) {
-        fprintf(stderr, "[!] Installation error from Symbian SWInstall: 0x%02X\n", resp[2]);
+        fprintf(stderr, "[!] Installation error from Symbian SWInstall: 0x%02X (%s)",
+                resp[2], trk_error_name(resp[2]));
+        if (len >= 7) {
+            int32_t os_err = (int32_t)((resp[3] << 24) | (resp[4] << 16) | (resp[5] << 8) | resp[6]);
+            fprintf(stderr, " [OS error: %d / 0x%08X]", os_err, (uint32_t)os_err);
+        } else if (len > 3) {
+            fprintf(stderr, " (data:");
+            for (int i = 3; i < len; i++) fprintf(stderr, " %02X", resp[i]);
+            fprintf(stderr, ")");
+        }
+        fputc('\n', stderr);
         if (resp[2] == 0xF9) {
             fprintf(stderr, "    (Certificate / Security Error: package signature rejected)\n");
         } else if (resp[2] == 0xF8) {
@@ -1145,6 +1472,50 @@ int bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path)
 
     printf("[+] Package '%s' successfully installed on Nokia phone!\n", sis_path);
     return 0;
+}
+
+static int trk_create_process_cmd(bb5_trk_t *trk, const char *path, const char *arguments, uint8_t *resp, size_t resp_max)
+{
+    char norm_path[512];
+    strncpy(norm_path, path, sizeof(norm_path) - 1);
+    norm_path[sizeof(norm_path) - 1] = '\0';
+    for (char *p = norm_path; *p; p++) {
+        if (*p == '/') *p = '\\';
+    }
+
+    size_t path_len = strlen(norm_path);
+    size_t args_len = arguments ? strlen(arguments) : 0;
+    size_t cmdline_len = path_len + args_len + 2; /* path\0args\0 */
+    if (cmdline_len > UINT16_MAX || cmdline_len + 7 > 512) {
+        fprintf(stderr, "[!] TRK executable path and arguments are too long.\n");
+        return -1;
+    }
+
+    uint8_t payload[512];
+    size_t idx = 0;
+    payload[idx++] = TRK_CMD_CREATE_PROCESS; /* 0x40 */
+    uint8_t create_token = trk->seq_id++;
+    payload[idx++] = create_token;
+    payload[idx++] = 0x00;                   /* Item type MSB: 0x00 */
+    payload[idx++] = 0x00;                   /* Item type LSB: 0x00 (Process) */
+    payload[idx++] = 0x00;                   /* Options: 0x00 */
+    payload[idx++] = (uint8_t)((cmdline_len >> 8) & 0xFF);
+    payload[idx++] = (uint8_t)(cmdline_len & 0xFF);
+    memcpy(&payload[idx], norm_path, path_len);
+    idx += path_len;
+    payload[idx++] = '\0';                   /* Binary delimiter */
+    if (args_len) {
+        memcpy(&payload[idx], arguments, args_len);
+        idx += args_len;
+    }
+    payload[idx++] = '\0';                   /* Arguments delimiter */
+
+    if (bb5_trk_send_packet(trk, payload, idx) < 0) {
+        fprintf(stderr, "[!] Failed to send CreateProcess packet.\n");
+        return -1;
+    }
+
+    return trk_recv_response(trk, create_token, resp, resp_max, 3000);
 }
 
 /*
@@ -1160,49 +1531,23 @@ int bb5_trk_launch(bb5_trk_t *trk, const char *exe_path, const char *arguments)
 
     if (!arguments) arguments = "";
 
-    size_t path_len = strlen(exe_path);
-    size_t args_len = strlen(arguments);
-    size_t cmdline_len = path_len + args_len + 2; /* path\0args\0 */
-    if (cmdline_len > UINT16_MAX || cmdline_len + 7 > sizeof(uint8_t[512])) {
-        fprintf(stderr, "[!] TRK executable path and arguments are too long.\n");
-        return -1;
-    }
-
     printf("[*] Launching '%s'%s%s via TRK supervisor...\n", exe_path,
-           args_len ? " " : "", args_len ? arguments : "");
-
-    /*
-     * Symbian MetroTRK 3.5 kDSCreateProcess (0x40) wire layout:
-     * - Item type: 0x0000 (kDSOSProcessItem)
-     * - Options: 0x00
-     * - CommandLine: executable\0arguments\0 with Big-Endian uint16 length including trailing \0
-     */
-    uint8_t payload[512];
-    size_t idx = 0;
-    payload[idx++] = TRK_CMD_CREATE_PROCESS; /* 0x40 */
-    uint8_t create_token = trk->seq_id++;
-    payload[idx++] = create_token;
-    payload[idx++] = 0x00;                   /* Item type MSB: 0x00 */
-    payload[idx++] = 0x00;                   /* Item type LSB: 0x00 (Process) */
-    payload[idx++] = 0x00;                   /* Options: 0x00 */
-    payload[idx++] = (uint8_t)((cmdline_len >> 8) & 0xFF);
-    payload[idx++] = (uint8_t)(cmdline_len & 0xFF);
-    memcpy(&payload[idx], exe_path, path_len);
-    idx += path_len;
-    payload[idx++] = '\0';                   /* Binary delimiter */
-    if (args_len) {
-        memcpy(&payload[idx], arguments, args_len);
-        idx += args_len;
-    }
-    payload[idx++] = '\0';                   /* Arguments delimiter */
-
-    if (bb5_trk_send_packet(trk, payload, idx) < 0) {
-        fprintf(stderr, "[!] Failed to send CreateProcess packet.\n");
-        return -1;
-    }
+           arguments[0] ? " " : "", arguments[0] ? arguments : "");
 
     uint8_t resp[TRK_MAX_PAYLOAD];
-    int len = trk_recv_response(trk, create_token, resp, sizeof(resp), 3000);
+    int len = trk_create_process_cmd(trk, exe_path, arguments, resp, sizeof(resp));
+
+    /* If initial attempt with path failed, also try with bare filename */
+    if (len >= 3 && resp[0] == TRK_CMD_REPLY_ACK && resp[2] != TRK_ERR_NONE) {
+        const char *base = strrchr(exe_path, '\\');
+        if (!base) base = strrchr(exe_path, '/');
+        if (base && *(base + 1)) {
+            const char *bare_name = base + 1;
+            printf("[*] Path '%s' returned 0x%02X; trying bare executable name '%s'...\n",
+                   exe_path, resp[2], bare_name);
+            len = trk_create_process_cmd(trk, bare_name, arguments, resp, sizeof(resp));
+        }
+    }
     if (len < 3 || resp[0] != TRK_CMD_REPLY_ACK) {
         if (len >= 2) {
             fprintf(stderr, "[!] CreateProcess expected ACK 0x80, got opcode 0x%02X token 0x%02X",
@@ -1214,13 +1559,32 @@ int bb5_trk_launch(bb5_trk_t *trk, const char *exe_path, const char *arguments)
             for (int i = 0; i < len; i++) fprintf(stderr, " %02X", resp[i]);
             fputc('\n', stderr);
         } else {
-            fprintf(stderr, "[!] CreateProcess timed out waiting for token 0x%02X.\n", create_token);
+            fprintf(stderr, "[!] CreateProcess timed out waiting for response.\n");
         }
         return -1;
     }
 
     if (resp[2] != TRK_ERR_NONE) {
-        fprintf(stderr, "[!] CreateProcess error from TRK: 0x%02X\n", resp[2]);
+        fprintf(stderr, "[!] CreateProcess error from TRK: 0x%02X (%s)", resp[2], trk_error_name(resp[2]));
+        if (len >= 7) {
+            int32_t os_err = (int32_t)((resp[3] << 24) | (resp[4] << 16) | (resp[5] << 8) | resp[6]);
+            fprintf(stderr, " [OS error: %d / 0x%08X]", os_err, (uint32_t)os_err);
+        } else if (len > 3) {
+            fprintf(stderr, " (data:");
+            for (int i = 3; i < len; i++) fprintf(stderr, " %02X", resp[i]);
+            fprintf(stderr, ")");
+        }
+        fputc('\n', stderr);
+        if (resp[2] == 0x20) {
+            fprintf(stderr,
+                    "[i] TRK 0x20 (KErrGeneral / KErrPermissionDenied) means MetroTRK could not\n"
+                    "    create the process. For a caps-All binary such as bb5loader.exe this is\n"
+                    "    expected: the TRK daemon runs with developer privileges (no TCB), so it\n"
+                    "    cannot spawn a more-privileged child, and an uninstalled package also\n"
+                    "    reports 0x20. Use the autonomous SWInstall path instead:\n"
+                    "      bb5-tools install bb5-loader/build/bb5loader.sisx --drive E\n"
+                    "    SWInstall runs with TCB/All and auto-launches the loader via EOpRun.\n");
+        }
         return -1;
     }
 
@@ -1263,9 +1627,12 @@ int bb5_trk_launch(bb5_trk_t *trk, const char *exe_path, const char *arguments)
 /*
  * Streams live RDebug logs, console prints, and catches crash/panic telemetry.
  */
-int bb5_trk_listen_logs(bb5_trk_t *trk)
+int bb5_trk_listen_logs(bb5_trk_t *trk, int timeout_ms)
 {
-    printf("[*] Streaming TRK diagnostic & panic telemetry (Ctrl+C to stop)...\n\n");
+    if (timeout_ms < 0)
+        printf("[*] Streaming TRK diagnostic & panic telemetry (Ctrl+C to stop)...\n\n");
+    else
+        printf("[*] Listening for TRK telemetry (%d s)...\n\n", timeout_ms / 1000);
 
     signal(SIGINT, trk_sigint_handler);
     g_trk_running = true;
@@ -1273,10 +1640,47 @@ int bb5_trk_listen_logs(bb5_trk_t *trk)
     trk->verbose = 0;
 
     uint8_t pkt[TRK_MAX_PAYLOAD];
+    int elapsed = 0;
 
     while (g_trk_running) {
-        int len = bb5_trk_recv_packet(trk, pkt, sizeof(pkt), 500);
+        int wait_ms = 500;
+        if (timeout_ms >= 0) {
+            if (elapsed >= timeout_ms) break;
+            if (wait_ms > timeout_ms - elapsed) wait_ms = timeout_ms - elapsed;
+        }
+        int len = bb5_trk_recv_packet(trk, pkt, sizeof(pkt), wait_ms);
+        if (timeout_ms >= 0) elapsed += wait_ms;
         if (len <= 0) continue;
+
+        /* Check if packet is raw ASCII text from RDebug / console */
+        bool is_ascii_text = (len > 0);
+        int check_len = len;
+        while (check_len > 0 && pkt[check_len - 1] == '\0') {
+            check_len--;
+        }
+        if (check_len == 0) is_ascii_text = false;
+        for (int i = 0; i < check_len; i++) {
+            uint8_t c = pkt[i];
+            if (c != '\r' && c != '\n' && c != '\t' && (c < 32 || c > 126)) {
+                is_ascii_text = false;
+                break;
+            }
+        }
+        if (is_ascii_text) {
+            int text_end = check_len;
+            while (text_end > 0 && (pkt[text_end - 1] == '\r' || pkt[text_end - 1] == '\n')) {
+                text_end--;
+            }
+            int text_start = 0;
+            while (text_start < text_end && (pkt[text_start] == '\r' || pkt[text_start] == '\n')) {
+                text_start++;
+            }
+            if (text_end > text_start) {
+                printf("[RDebug] %.*s\n", text_end - text_start, (const char *)&pkt[text_start]);
+                fflush(stdout);
+            }
+            continue;
+        }
 
         uint8_t cmd = pkt[0];
 
@@ -1307,8 +1711,8 @@ int bb5_trk_listen_logs(bb5_trk_t *trk)
             continue;
         }
 
-        if (cmd == TRK_CMD_WRITE_FILE) {
-            /* Target-to-host DSWriteFile (0xD0). */
+        if (cmd == TRK_CMD_WRITE_FILE || cmd == 0xD1) {
+            /* Target-to-host DSWriteFile (0xD0) or DSConsoleWrite / RDebug (0xD1). */
             if (len >= 7) {
                 uint16_t str_len = (uint16_t)((pkt[5] << 8) | pkt[6]);
                 if (len >= 7 + str_len) {
@@ -1322,7 +1726,13 @@ int bb5_trk_listen_logs(bb5_trk_t *trk)
                     uint8_t ack_payload[3] = { TRK_CMD_REPLY_ACK, pkt[1], TRK_ERR_NONE };
                     bb5_trk_send_packet(trk, ack_payload, sizeof(ack_payload));
                 }
+            } else if (len >= 3) {
+                printf("[RDebug] %.*s\n", len - 3, (const char *)&pkt[2]);
+                fflush(stdout);
+                uint8_t ack_payload[3] = { TRK_CMD_REPLY_ACK, pkt[1], TRK_ERR_NONE };
+                bb5_trk_send_packet(trk, ack_payload, sizeof(ack_payload));
             }
+            continue;
         } else if (cmd == 0xA0) { /* Qt TrkNotifyCreated */
             if (len >= 12) {
                 /* Continue the newly created process/thread using the eight
@@ -1338,6 +1748,10 @@ int bb5_trk_listen_logs(bb5_trk_t *trk)
             }
         } else if (cmd == 0xA1 || cmd == 0xA2 || cmd == 0xA6 || cmd == 0xA7) {
             /* Qt acknowledges deleted-item and processor-state events. */
+            printf("[TRK notification 0x%02X (%s)]", cmd, trk_cmd_name(cmd));
+            for (int i = 2; i < len; i++) printf(" %02X", pkt[i]);
+            fputc('\n', stdout);
+            fflush(stdout);
             uint8_t ack_payload[3] = { TRK_CMD_REPLY_ACK, pkt[1], TRK_ERR_NONE };
             (void)bb5_trk_send_packet(trk, ack_payload, sizeof(ack_payload));
         } else if (cmd == TRK_CMD_NOTIFY_STOPPED) {
@@ -1388,6 +1802,11 @@ int bb5_trk_listen_logs(bb5_trk_t *trk)
             bb5_trk_send_packet(trk, ack_payload, sizeof(ack_payload));
         } else if (cmd == TRK_CMD_REPLY_ACK) {
             /* Spurious or delayed ACK, ignore */
+        } else {
+            printf("[TRK pkt len=%d cmd=0x%02X (%s)]", len, cmd, trk_cmd_name(cmd));
+            for (int i = 1; i < len; i++) printf(" %02X", pkt[i]);
+            putchar('\n');
+            fflush(stdout);
         }
     }
 

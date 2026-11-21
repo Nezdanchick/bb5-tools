@@ -96,47 +96,90 @@ def make_array(elem_type: int, elements: list) -> bytes:
 # Standard Symbian OS v9.x Compiled Resource Generator (Ensymble RSC Engine)
 # ============================================================================
 
-def make_s60_string(s: str) -> bytes:
-    b = s.encode("ascii")
-    return bytes([len(b), len(b)]) + b
+class SymbianResource:
+    def __init__(self, fieldtypes: list, *args):
+        self.fieldvalues = []
+        offset = 0
+        for n in range(len(args)):
+            ftype = fieldtypes[n]
+            fval = args[n]
+            if ftype == 'BYTE':
+                self.fieldvalues.append(struct.pack('<B', int(fval) & 0xFF))
+                offset += 1
+            elif ftype == 'WORD':
+                self.fieldvalues.append(struct.pack('<H', int(fval) & 0xFFFF))
+                offset += 2
+            elif ftype in ('LONG', 'LLINK'):
+                self.fieldvalues.append(struct.pack('<I', int(fval) & 0xFFFFFFFF))
+                offset += 4
+            elif ftype == 'LTEXT':
+                s = str(fval)
+                self.fieldvalues.append(struct.pack('<B', len(s)))
+                offset += 1
+                if len(s) > 0:
+                    if (offset & 1) != 0:
+                        self.fieldvalues.append(b'\xab')
+                        offset += 1
+                    fval_enc = s.encode('utf-16le')
+                    self.fieldvalues.append(fval_enc)
+                    offset += len(fval_enc)
+
+    def tobytes(self) -> bytes:
+        return b''.join(self.fieldvalues)
+
+
+def build_rsc_file(uid2: int, uid3: int, flags: int, resources: list) -> bytes:
+    crc = calc_uid_crc(0x101F4A6B, uid2, uid3)
+    uids = struct.pack('<IIII', 0x101F4A6B, uid2, uid3, crc)
+    flags_byte = struct.pack('<B', flags)
+    max_len_placeholder = b'\x00\x00'
+    bitmap = b'\x00' * ((len(resources) + 7) // 8)
+    header_prefix = uids + flags_byte + max_len_placeholder + bitmap
+
+    offsets = []
+    curr_offset = len(header_prefix)
+    max_rlen = 0
+    body_parts = []
+
+    for res_bytes in resources:
+        rlen = len(res_bytes)
+        if rlen > max_rlen:
+            max_rlen = rlen
+        offsets.append(curr_offset)
+        body_parts.append(res_bytes)
+        curr_offset += rlen
+    offsets.append(curr_offset)
+
+    header = uids + flags_byte + struct.pack('<H', max_rlen) + bitmap
+    index_table = b''.join(struct.pack('<H', off) for off in offsets)
+    return header + b''.join(body_parts) + index_table
 
 
 def build_reg_rsc(uid3: int, app_file: str, loc_path: str) -> bytes:
     """Build standard Symbian APP_REGISTRATION_INFO resource conforming strictly to S60 3rd Bafl."""
-    crc = calc_uid_crc(0x101F4A6B, 0x101F8021, uid3)
-    uids = struct.pack("<IIII", 0x101F4A6B, 0x101F8021, uid3, crc)
-    payload = bytearray()
-    payload.extend(b"\x00\x09\x00\x00\x00\x00\x00\x00\x00\x00")
-    payload.extend(make_s60_string(app_file))
-    payload.extend(b"\x05\x00\x00\x00\x00")
-    payload.extend(make_s60_string(loc_path))
-    payload.extend(b"\x14\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
-    start_offset = 20
-    end_offset = start_offset + len(payload)
-    max_len = len(payload) + 33
-    header = uids + struct.pack("<BHB", 0x00, max_len, 0x01)
-    index_table = struct.pack("<HH", start_offset, end_offset)
-    return header + bytes(payload) + index_table
+    res = SymbianResource(
+        ["LONG", "LLINK", "LTEXT", "LONG", "LTEXT", "LONG",
+         "BYTE", "BYTE", "BYTE", "BYTE", "LTEXT", "BYTE",
+         "WORD", "WORD", "WORD", "LLINK"],
+        0, 0, app_file, 0, loc_path, 1,
+        0, 0, 0, 0, "", 0,
+        0, 0, 0, 0
+    )
+    return build_rsc_file(0x101F8021, uid3, 0x00, [res.tobytes()])
 
 
-def build_app_rsc(caption: str, short_caption: str, mif_path: str) -> bytes:
+def build_app_rsc(caption: str, short_caption: str, mif_path: str = "") -> bytes:
     """Build standard Symbian LOCALISABLE_APP_INFO resource conforming strictly to S60 3rd Bafl."""
-    crc = calc_uid_crc(0x101F4A6B, 0x00000000, 0x00000000)
-    uids = struct.pack("<IIII", 0x101F4A6B, 0x00000000, 0x00000000, crc)
-    payload = bytearray()
-    payload.extend(b"\x00\x09\x00\x00\x00\x00\x00\x00\x00\x00")
-    payload.extend(make_s60_string(short_caption))
-    payload.extend(b"\x09\x00\x00\x00\x00\x00\x00\x00\x00")
-    payload.extend(make_s60_string(caption))
-    payload.extend(b"\x03\x00\x00")
-    payload.extend(make_s60_string(mif_path))
-    payload.extend(b"\x03\x00\x00\x00")
-    start_offset = 20
-    end_offset = start_offset + len(payload)
-    max_len = len(payload) + 47
-    header = uids + struct.pack("<BHB", 0x01, max_len, 0x01)
-    index_table = struct.pack("<HH", start_offset, end_offset)
-    return header + bytes(payload) + index_table
+    num_icons = 1 if mif_path else 0
+    res = SymbianResource(
+        ["LONG", "LLINK", "LTEXT",
+         "LONG", "LLINK", "LTEXT",
+         "WORD", "LTEXT", "WORD", "LTEXT"],
+        0, 0, short_caption,
+        0, 0, caption,
+        num_icons, mif_path, 0, ""
+    )
+    return build_rsc_file(0x00000000, 0x00000000, 0x01, [res.tobytes()])
 
 
 def generate_svg_icon_from_image(img_path: str, size: int = 64, num_colors: int = 28) -> bytes:
@@ -279,15 +322,21 @@ def generate_package(project_root: str, out_path: str, manifest: dict) -> str:
 
     uid_tlv = make_tlv(0x09, struct.pack('<I', package_uid))
     vendor_unique = make_string(vendor)
-    names_arr = make_array(0x01, [name.encode('utf-16le')])
-    vendor_arr = make_array(0x01, [vendor.encode('utf-16le')])
+    names_arr = make_array(0x01, [name.encode('utf-16le') for _ in languages])
+    vendor_arr = make_array(0x01, [vendor.encode('utf-16le') for _ in languages])
     ver_tlv = make_tlv(0x04, struct.pack('<III', *(int(v) for v in version)))
     datetime_val = bytes.fromhex('0600000004000000ea070704070000000300000009062600')
     datetime_tlv = make_tlv(0x08, datetime_val)
     info_tlv = make_tlv(0x0E, uid_tlv + vendor_unique + names_arr + vendor_arr + ver_tlv + datetime_tlv + b'\x00\x00')
 
-    # Empty supported-device and dependency lists keep the package model agnostic.
-    prereq_tlv = make_tlv(0x11, make_array(0x12, []) + make_array(0x12, []))
+    # S60 3rd/5th Target device dependency (0x101F7961)
+    # Eliminates the "Application incompatible with phone" prompt during installation.
+    s60_uid_tlv = make_tlv(0x09, struct.pack('<I', 0x101F7961))
+    s60_from_ver = make_tlv(0x04, struct.pack('<III', 0, 0, 0))
+    s60_ver_range = make_tlv(0x05, s60_from_ver)
+    s60_dep_names = make_array(0x01, ["Series60ProductID".encode('utf-16le') for _ in languages])
+    s60_target_device = s60_uid_tlv + s60_ver_range + s60_dep_names
+    prereq_tlv = make_tlv(0x11, make_array(0x12, [s60_target_device]) + make_array(0x12, []))
 
     files_to_package = []
     app = manifest.get("application")
@@ -298,7 +347,9 @@ def generate_package(project_root: str, out_path: str, manifest: dict) -> str:
         res_dir = os.path.join(project_root, "build/res")
         os.makedirs(res_dir, exist_ok=True)
 
-        mif_remote = app.get("mif_path", rf"!:\resource\apps\{resource_name}.mif")
+        mif_remote = app.get("mif_path", rf"\resource\apps\{resource_name}.mif")
+        if len(mif_remote) >= 2 and mif_remote[1] == ':':
+            mif_remote = mif_remote[2:]
         if app.get("icon_source"):
             icon_source = _project_file(project_root, app["icon_source"])
             print(f"[*] Generating application icon from: {icon_source}")
@@ -311,25 +362,39 @@ def generate_package(project_root: str, out_path: str, manifest: dict) -> str:
                 f.write(mif_data)
             files_to_package.append({
                 "src": mif_file,
-                "dst": app.get("mif_destination", rf"!:\resource\apps\{resource_name}.mif"),
+                "dst": app.get("mif_destination", rf"C:\resource\apps\{resource_name}.mif"),
                 "executable": False,
-                "options": 0x00008000,
+                "options": 0x00000000,
             })
 
-        rsc_file = os.path.join(res_dir, f"{resource_name}.rsc")
+        loc_rsc_file = os.path.join(res_dir, f"{resource_name}_loc.rsc")
+        loc_r01_file = os.path.join(res_dir, f"{resource_name}_loc.r01")
+        loc_r16_file = os.path.join(res_dir, f"{resource_name}_loc.r16")
         reg_file = os.path.join(res_dir, f"{resource_name}_reg.rsc")
-        with open(rsc_file, 'wb') as f:
-            f.write(build_app_rsc(app.get("caption", name), app.get("short_caption", app.get("caption", name)), mif_remote))
-        localisable_path = app.get("localisable_path", rf"\resource\apps\{resource_name}")
+
+        app_loc_data = build_app_rsc(
+            app.get("caption", name),
+            app.get("short_caption", app.get("caption", name)),
+            mif_remote
+        )
+        for p in (loc_rsc_file, loc_r01_file, loc_r16_file):
+            with open(p, 'wb') as f:
+                f.write(app_loc_data)
+
+        localisable_path = app.get("localisable_path", rf"\resource\apps\{resource_name}_loc")
         with open(reg_file, 'wb') as f:
             f.write(build_reg_rsc(app_uid, app_file, localisable_path))
 
         files_to_package.extend([
-            {"src": rsc_file, "dst": app.get("rsc_destination", rf"!:\resource\apps\{resource_name}.rsc"),
-             "executable": False, "options": 0x00008000},
+            {"src": loc_rsc_file, "dst": rf"C:\resource\apps\{resource_name}_loc.rsc",
+             "executable": False, "options": 0x00000000},
+            {"src": loc_r01_file, "dst": rf"C:\resource\apps\{resource_name}_loc.r01",
+             "executable": False, "options": 0x00000000},
+            {"src": loc_r16_file, "dst": rf"C:\resource\apps\{resource_name}_loc.r16",
+             "executable": False, "options": 0x00000000},
             {"src": reg_file, "dst": app.get("registration_destination",
-                rf"!:\private\10003a3f\import\apps\{resource_name}_reg.rsc"),
-             "executable": False, "options": 0},
+                rf"C:\private\10003a3f\import\apps\{resource_name}_reg.rsc"),
+             "executable": False, "options": 0x00000000},
         ])
 
     files_to_package.extend(manifest.get("files", []))
@@ -345,7 +410,8 @@ def generate_package(project_root: str, out_path: str, manifest: dict) -> str:
         src = _project_file(project_root, item["src"])
         dst = item["dst"]
         executable = bool(item.get("executable", False))
-        options = int(item.get("options", 0x00008000))
+        options = int(item.get("options", 0x00000000))
+        operation = int(item.get("operation", 1)) # 1 = EOpInstall, 2 = EOpRun
         if not os.path.isfile(src):
             raise FileNotFoundError(f"Missing package file: {src}")
         with open(src, 'rb') as f:
@@ -365,7 +431,7 @@ def generate_package(project_root: str, out_path: str, manifest: dict) -> str:
                 fd_body += make_tlv(0x29, struct.pack('<Q', exe_caps))
         hash_body = struct.pack('<I', 1) + make_tlv(0x25, hashlib.sha1(raw).digest())
         fd_body += make_tlv(0x19, hash_body)
-        fd_body += struct.pack('<IIQQI', 1, options, c_len, u_len, idx)
+        fd_body += struct.pack('<IIQQI', operation, options, c_len, u_len, idx)
         file_descriptions.append(fd_body)
         file_data_list.append(make_tlv(0x03, struct.pack('<IQ', 1, u_len) + comp))
 
@@ -395,7 +461,7 @@ def generate_package(project_root: str, out_path: str, manifest: dict) -> str:
         f.write(final_pkg)
     print(f"[+] Successfully generated SISX: {out_path} ({len(final_pkg):,} bytes)")
     print(f"    - Name:       {name} ({'.'.join(str(v) for v in version)})")
-    print("    - Target:     No model-specific SIS prerequisite")
+    print("    - Target:     Series60ProductID (0x101F7961)")
     print(f"    - Header Chk: 0x{header_crc:08X}")
     return out_path
 

@@ -132,9 +132,12 @@ int  bb5_trk_recv_packet(bb5_trk_t *trk, uint8_t *out_payload, size_t max_len, i
 
 int  bb5_trk_connect(bb5_trk_t *trk);
 int  bb5_trk_launch(bb5_trk_t *trk, const char *exe_path, const char *arguments);
-int  bb5_trk_listen_logs(bb5_trk_t *trk);
+int  bb5_trk_listen_logs(bb5_trk_t *trk, int timeout_ms);
 int  bb5_trk_remote_file_exists(bb5_trk_t *trk, const char *remote_path);
 int  bb5_trk_upload_file(bb5_trk_t *trk, const char *local_path, const char *remote_path);
-int  bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path);
+int  bb5_trk_download_file(bb5_trk_t *trk, const char *remote_path, const char *local_path);
+int  bb5_trk_read_memory(bb5_trk_t *trk, uint32_t addr, uint16_t length, uint8_t *out_data);
+int  bb5_trk_write_memory(bb5_trk_t *trk, uint32_t addr, uint16_t length, const uint8_t *in_data);
+int  bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path, char target_drive);
 
 #endif /* BB5_TRK_H */

@@ -460,7 +460,7 @@ int bb5_obex_ls(bb5_context_t *ctx, const char *remote_path)
     int transferred = 0;
     libusb_bulk_transfer(ctx->handle, NOKIA_EP_OBEX_OUT, pkt, pos + 3, &transferred, BB5_USB_TIMEOUT_MS);
 
-    unsigned char resp[4096];
+    unsigned char resp[65536];
     int r = 0;
     transferred = obex_read_packet(ctx, resp, sizeof(resp) - 1, BB5_USB_TIMEOUT_MS);
     if (transferred < 0) r = transferred;
@@ -484,6 +484,8 @@ int bb5_obex_ls(bb5_context_t *ctx, const char *remote_path)
         return 0;
     }
 
+    fprintf(stderr, "[!] Folder listing failed: read r=%d (%s), %d bytes\n",
+            r, r < 0 ? libusb_error_name(r) : "ok", transferred);
     return -1;
 }
 
@@ -688,6 +690,7 @@ int bb5_obex_get_file(bb5_context_t *ctx, const char *remote_path, const char *l
     libusb_bulk_transfer(ctx->handle, NOKIA_EP_OBEX_OUT, pkt, pos, &transferred, BB5_USB_TIMEOUT_MS);
 
     size_t total_received = 0;
+    bool file_found = false;
     while (1) {
         unsigned char resp[65536];
         int n = obex_read_packet(ctx, resp, sizeof(resp), BB5_USB_TIMEOUT_MS);
@@ -706,6 +709,7 @@ int bb5_obex_get_file(bb5_context_t *ctx, const char *remote_path, const char *l
             }
             break;
         }
+        file_found = true;
 
         int idx = 3;
         while (idx < n) {
@@ -752,14 +756,12 @@ int bb5_obex_get_file(bb5_context_t *ctx, const char *remote_path, const char *l
 
     fclose(fout);
     bb5_obex_disconnect(ctx);
-    if (total_received > 0) {
+    if (file_found) {
         printf("[+] Pulled %s -> %s (%zu bytes)\n", remote_path, local_path, total_received);
         return 0;
     } else {
         unlink(local_path);
-        if (ctx->verbose) {
-            fprintf(stderr, "[!] File %s not found on device (or empty)\n", remote_path);
-        }
+        fprintf(stderr, "[!] File %s not found on device\n", remote_path);
         return -1;
     }
 }

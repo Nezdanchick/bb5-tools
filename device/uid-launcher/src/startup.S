@@ -21,7 +21,7 @@ init_thread:
     mov     r1, sp
     bl      _ZN8UserHeap15SetupThreadHeapEiR24SStdEpocThreadCreateInfo
     cmp     r0, #0
-    bne     exit_thread
+    blt     exit_thread
 
     bl      _ZN4User11InitProcessEv
     bl      E32Main
