@@ -4,37 +4,47 @@
 interface. The packet framing and startup ordering are based on Nokia MetroTRK
 protocol standards. No proprietary SDK binaries participate in this build.
 
+> [!CAUTION]
+> **Do NOT run `bb5-tools obex` (or any USB OBEX commands) while App TRK / MetroTRK is running.**
+> OBEX resets the Nokia USB composite interface and drops the active TRK debug session.
+> Use TRK file-transfer commands (`bb5-tools push`, `bb5-tools pull`, `bb5-tools cat`) instead.
+
 ## Commands
 
 Run from this project directory:
 
 ```sh
-./build/bb5-tools logs                         # connect and listen
-./build/bb5-tools logs 0x10005903              # resolve and launch installed app by UID
-./build/bb5-tools logs E:\\sys\\bin\\app.exe  # launch an explicit executable, then listen
-./build/bb5-tools logs --port /dev/ttyACM1      # select a serial node
+./build/bb5-tools debug                                        # verify TRK connection and listen for logs
+./build/bb5-tools logs                                         # alias for debug
+./build/bb5-tools logs 0x10005903                              # resolve and launch installed app by UID
+./build/bb5-tools logs E:\\sys\\bin\\app.exe                   # launch an explicit executable, then listen
+./build/bb5-tools logs --port /dev/ttyACM1                     # select a serial node
+./build/bb5-tools install app.sisx [--drive C|E]               # silent install via TRK
+./build/bb5-tools uninstall app.sisx [--drive C|E] [--dry-run] # uninstall package using its SISX manifest + registry
+./build/bb5-tools uninstall 0xE72F2C8F [--dry-run]             # uninstall by scanning sisregistry\<uid>\*.reg
+./build/bb5-tools reinstall app.sisx [--drive C|E]             # clean uninstall + install via TRK
 ```
 
-MetroTRK `CreateProcess` accepts an executable path, not an application UID.
+To quickly verify that App TRK is connected and responding over USB, run `bb5-tools debug` (or `timeout 4 bb5-tools debug`); seeing `Handshake established!` confirms the link is live.
+
+MetroTRK `CreateProcess` accepts an executable path, not an application UID, and runs without `TCB`/`AllFiles`.
 For UID mode, `bb5-tools` first checks for known built-in apps (Clock, Phone,
 Contacts, Calendar, Browser, etc.) and maps them directly to ROM paths
 (`Z:\sys\bin\...`).
 
-For custom or third-party apps, `bb5-tools` checks for its generic bridge at
-`C:\sys\bin\bb5uidlaunch.exe`. If missing, `bb5-tools` automatically locates
-`bb5uidlaunch.sisx` (built locally or installed at
-`/usr/local/share/bb5-tools/bb5uidlaunch.sisx`), transfers and silently installs
-it via the TRK installer command (`0x4D`), then launches it with the target UID.
-The bridge executes `RProcess::Create` + `proc.Resume()` on the device.
+For third-party UID launches and full package uninstallation, `bb5-tools` uses a single unified on-device helper package `bb5helper.sisx` (`C:\sys\bin\bb5helper.exe` + TCB/AllFiles stage 2 `C:\sys\bin\bb5helper_tcb.exe`). If missing, `bb5-tools` automatically locates `bb5helper.sisx` (built locally or installed at `/usr/local/share/bb5-tools/bb5helper.sisx`), transfers and silently installs it onto `C:` via TRK (`0x4D`), then executes it:
+- **UID launch**: executes `RProcess::Create` + `proc.Resume()`.
+- **Uninstall by `.sisx` (`uninstall app.sisx`)**: parses the local `.sisx` controller TLV (`SISInfo`/`SISInstallBlock`), uploads a job list to `C:\data\bb5h_in.txt`, kills running processes matching that `SecureId`, deletes every listed payload/resource (plus `C:\sys\hash\*` for `E:`/`F:` binaries), and removes `sisregistry\<uid>\` and `private\<uid>\`.
+- **Uninstall by UID (`uninstall 0x...`)**: kills matching `SecureId` processes, scans `sisregistry\<uid>\*.reg` on device, and removes registered payloads, `sisregistry\<uid>\`, `private\<uid>\`, and `sys\hash\`.
 
-Build the bridge package autonomously with:
+Build the unified helper package autonomously with:
 
 ```sh
-make uid-launcher
+make helper
 ```
 
-The bridge is built using LLVM Clang, `ld.lld`, custom EKA2 CRT0 stubs, and
-internal `e32.py`/`sisx.py` packers with no external SDK dependencies.
+The helper is built using LLVM Clang, `ld.lld`, shared EKA2 CRT0 stubs, and
+native `elf2e32`/`sisxgen` CMake targets with no Python or external SDK dependencies.
 
 ## Port discovery and opening
 

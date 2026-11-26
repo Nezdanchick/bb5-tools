@@ -22,6 +22,7 @@
 #include "bb5_obex.h"
 #include "bb5_trk.h"
 #include <ctype.h>
+#include <zlib.h>
 
 static void print_banner(void)
 {
@@ -45,6 +46,8 @@ static void print_usage(const char *prog)
            "  %s obex --rm <remote_path>\n"
            "  %s obex --ls [remote_path]\n"
            "  %s install <package.sisx> [--drive <C|E>]\n"
+           "  %s uninstall <package.sisx|app_UID> [--drive <C|E>] [--dry-run]\n"
+           "  %s reinstall <package.sisx> [--drive <C|E>]\n"
            "  %s deploy-linux <zImage> <dtb> <initramfs> [cmdline]\n"
            "  %s reboot [--kexec]\n"
            "  %s disarm\n"
@@ -54,14 +57,18 @@ static void print_usage(const char *prog)
            "Examples:\n"
            "  %s info\n"
            "  %s obex --push build/zImage E:/linux/zImage\n"
-           "  %s install build/package.sisx --drive E\n"
+           "  %s install build/package.sisx --drive C\n"
+           "  %s uninstall build/package.sisx --drive C\n"
+           "  %s uninstall 0xE72F2C8F\n"
+           "  %s reinstall build/package.sisx --drive C\n"
            "  %s debug 0x10005903\n"
            "  %s debug E:\\sys\\bin\\application.exe\n"
            "  %s debug --gdb-port 3333 0xE72F2C8F\n"
            "  %s flash-dump full_nand.dmp all-safe --dead-mode\n\n"
            "Legacy options are also available; use --help for the command list.\n",
            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-           prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+           prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
+           prog, prog, prog, prog, prog);
 }
 
 typedef struct {
@@ -91,6 +98,382 @@ static const bb5_app_uid_map_t kKnownAppUids[] = {
     { 0x101F857A, "Z:\\sys\\bin\\mplayer.exe",     "Music Player" },
     { 0x102072C4, "Z:\\sys\\bin\\videoplayer.exe", "Video Player" },
 };
+
+static bool is_protected_uid(uint32_t uid)
+{
+    return uid < 0x20000000U ||
+           uid == 0x200170BBU || uid == 0x200159D9U ||
+           uid == 0xE0000BB9U || uid == 0xE0000BBAU;
+}
+
+static const char *find_helper_sis_path(char *buf, size_t max_len)
+{
+    const char *env = getenv("BB5_TRK_HELPER_SIS");
+    if (env && env[0] && access(env, F_OK) == 0) return env;
+
+    char exe_dir[PATH_MAX];
+    ssize_t el = readlink("/proc/self/exe", exe_dir, sizeof(exe_dir) - 1);
+    if (el > 0) {
+        exe_dir[el] = '\0';
+        char *sl = strrchr(exe_dir, '/');
+        if (sl) *sl = '\0';
+        snprintf(buf, max_len, "%s/../share/bb5-tools/bb5helper.sisx", exe_dir);
+        if (access(buf, F_OK) == 0) return buf;
+    }
+
+    const char *cands[] = {
+        "bb5-tools/device/helper/build/bb5helper.sisx",
+        "device/helper/build/bb5helper.sisx",
+        "/usr/local/share/bb5-tools/bb5helper.sisx",
+    };
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        if (access(cands[i], F_OK) == 0) return cands[i];
+    }
+    return NULL;
+}
+
+static int launch_helper(bb5_trk_t *trk, const char *args, bool stopped)
+{
+    const char *helper_exe = getenv("BB5_TRK_HELPER");
+    if (!helper_exe || !helper_exe[0]) helper_exe = "C:\\sys\\bin\\bb5helper.exe";
+
+    int rc = stopped
+        ? bb5_trk_launch_stopped(trk, helper_exe, args)
+        : bb5_trk_launch(trk, helper_exe, args);
+    if (rc >= 0) return rc;
+
+    char sis_buf[PATH_MAX + 64];
+    const char *sis_path = find_helper_sis_path(sis_buf, sizeof(sis_buf));
+    if (!sis_path) {
+        fprintf(stderr, "[!] %s not on phone and bb5helper.sisx not found locally.\n", helper_exe);
+        return -1;
+    }
+    printf("[*] Deploying bb5-tools Helper '%s' to C:...\n", sis_path);
+    if (bb5_trk_install_sis(trk, sis_path, 'C') < 0) return -1;
+
+    rc = stopped
+        ? bb5_trk_launch_stopped(trk, helper_exe, args)
+        : bb5_trk_launch(trk, helper_exe, args);
+    if (rc < 0) {
+        fprintf(stderr, "[!] Failed to launch %s after install.\n", helper_exe);
+    }
+    return rc;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Minimal Symbian SISX (SISv9) controller parser for uninstall manifest      */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t uid;
+    char   **paths;
+    size_t   num_paths;
+    size_t   cap_paths;
+} sisx_manifest_t;
+
+static void sisx_manifest_free(sisx_manifest_t *m)
+{
+    for (size_t i = 0; i < m->num_paths; i++) free(m->paths[i]);
+    free(m->paths);
+    memset(m, 0, sizeof(*m));
+}
+
+static void sisx_manifest_add_path(sisx_manifest_t *m, const char *path)
+{
+    if (!path || strlen(path) < 4) return;
+    for (size_t i = 0; i < m->num_paths; i++) {
+        if (strcasecmp(m->paths[i], path) == 0) return;
+    }
+    if (m->num_paths == m->cap_paths) {
+        size_t ncap = m->cap_paths ? m->cap_paths * 2 : 16;
+        char **np = realloc(m->paths, ncap * sizeof(char *));
+        if (!np) return;
+        m->paths = np;
+        m->cap_paths = ncap;
+    }
+    m->paths[m->num_paths++] = strdup(path);
+}
+
+static uint32_t rd_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool sis_next_tlv(const uint8_t *buf, size_t *pos, size_t end,
+                         uint32_t *out_tag, const uint8_t **out_val, size_t *out_len)
+{
+    if (*pos + 8 > end) return false;
+    uint32_t tag = rd_le32(buf + *pos);
+    uint32_t llo = rd_le32(buf + *pos + 4);
+    size_t hdr = 8;
+    uint64_t len = llo;
+    if (llo & 0x80000000U) {
+        if (*pos + 12 > end) return false;
+        uint32_t lhi = rd_le32(buf + *pos + 8);
+        len = ((uint64_t)lhi << 32) | (llo & 0x7FFFFFFFU);
+        hdr = 12;
+    }
+    size_t padded = (size_t)((len + 3ULL) & ~3ULL);
+    if (len > (uint64_t)(end - *pos - hdr) || padded > (end - *pos - hdr)) return false;
+    *out_tag = tag;
+    *out_val = buf + *pos + hdr;
+    *out_len = (size_t)len;
+    *pos += hdr + padded;
+    return true;
+}
+
+static char *utf16le_to_ascii(const uint8_t *p, size_t byte_len)
+{
+    size_t units = byte_len / 2;
+    char *s = malloc(units + 1);
+    if (!s) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < units; i++) {
+        uint16_t ch = (uint16_t)p[i * 2] | ((uint16_t)p[i * 2 + 1] << 8);
+        if (ch == 0) break;
+        s[o++] = (ch >= 0x20 && ch < 0x7F) ? (char)ch : '?';
+    }
+    s[o] = '\0';
+    return s;
+}
+
+static void parse_install_block(const uint8_t *buf, size_t len, sisx_manifest_t *m);
+
+static void parse_sis_array(const uint8_t *buf, size_t len, sisx_manifest_t *m)
+{
+    if (len < 4) return;
+    uint32_t elem_type = rd_le32(buf);
+    size_t pos = 4;
+    while (pos + 4 <= len) {
+        uint32_t elen = rd_le32(buf + pos);
+        pos += 4;
+        size_t padded = ((size_t)elen + 3U) & ~3U;
+        if ((size_t)elen > len - pos || padded > len - pos) break;
+        const uint8_t *eval = buf + pos;
+        pos += padded;
+
+        if (elem_type == 0x18) { /* SISFileDescription: first SISString (0x01) is target path */
+            size_t fp = 0;
+            uint32_t ftag;
+            const uint8_t *fval;
+            size_t flen;
+            if (sis_next_tlv(eval, &fp, elen, &ftag, &fval, &flen) && ftag == 0x01) {
+                char *p = utf16le_to_ascii(fval, flen);
+                if (p) {
+                    sisx_manifest_add_path(m, p);
+                    free(p);
+                }
+            }
+        } else if (elem_type == 0x1D || elem_type == 0x1E) { /* SISIf / SISElseIf */
+            size_t ip = 0;
+            uint32_t itag;
+            const uint8_t *ival;
+            size_t ilen;
+            while (sis_next_tlv(eval, &ip, elen, &itag, &ival, &ilen)) {
+                if (itag == 0x1C) {
+                    parse_install_block(ival, ilen, m);
+                } else if (itag == 0x02) {
+                    parse_sis_array(ival, ilen, m);
+                }
+            }
+        }
+    }
+}
+
+static void parse_install_block(const uint8_t *buf, size_t len, sisx_manifest_t *m)
+{
+    size_t pos = 0;
+    uint32_t tag;
+    const uint8_t *val;
+    size_t vlen;
+    while (sis_next_tlv(buf, &pos, len, &tag, &val, &vlen)) {
+        if (tag == 0x02) {
+            parse_sis_array(val, vlen, m);
+        } else if (tag == 0x1C) {
+            parse_install_block(val, vlen, m);
+        }
+    }
+}
+
+static void parse_controller_tlv(const uint8_t *buf, size_t len, sisx_manifest_t *m)
+{
+    size_t pos = 0;
+    uint32_t tag;
+    const uint8_t *val;
+    size_t vlen;
+    /* Unwrap outer SISController (0x0D) if present */
+    if (sis_next_tlv(buf, &pos, len, &tag, &val, &vlen) && tag == 0x0D) {
+        buf = val;
+        len = vlen;
+    }
+    pos = 0;
+    while (sis_next_tlv(buf, &pos, len, &tag, &val, &vlen)) {
+        if (tag == 0x0E) { /* SISInfo */
+            size_t ip = 0;
+            uint32_t itag;
+            const uint8_t *ival;
+            size_t ilen;
+            if (sis_next_tlv(val, &ip, vlen, &itag, &ival, &ilen) && itag == 0x09 && ilen >= 4) {
+                m->uid = rd_le32(ival);
+            }
+        } else if (tag == 0x1C) { /* SISInstallBlock */
+            parse_install_block(val, vlen, m);
+        }
+    }
+}
+
+static bool parse_sisx_manifest(const char *path, sisx_manifest_t *m)
+{
+    memset(m, 0, sizeof(*m));
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "[!] Cannot open SISX file '%s'\n", path);
+        return false;
+    }
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz < 24 || sz > 64 * 1024 * 1024L) {
+        fclose(fp);
+        fprintf(stderr, "[!] Invalid SISX size for '%s'\n", path);
+        return false;
+    }
+    uint8_t *raw = malloc((size_t)sz);
+    if (!raw || fread(raw, 1, (size_t)sz, fp) != (size_t)sz) {
+        fclose(fp);
+        free(raw);
+        fprintf(stderr, "[!] Failed to read SISX file '%s'\n", path);
+        return false;
+    }
+    fclose(fp);
+
+    if (rd_le32(raw) != 0x10201A7AU) {
+        free(raw);
+        fprintf(stderr, "[!] '%s' is not a valid Symbian 9 SISX package (bad magic)\n", path);
+        return false;
+    }
+    m->uid = rd_le32(raw + 8);
+
+    size_t pos = 16;
+    uint32_t ctag;
+    const uint8_t *cval;
+    size_t clen;
+    if (!sis_next_tlv(raw, &pos, (size_t)sz, &ctag, &cval, &clen) || ctag != 0x0C) {
+        free(raw);
+        fprintf(stderr, "[!] Missing SISContents in '%s'\n", path);
+        return false;
+    }
+
+    size_t cp = 0;
+    uint32_t tag;
+    const uint8_t *val;
+    size_t vlen;
+    while (sis_next_tlv(cval, &cp, clen, &tag, &val, &vlen)) {
+        if (tag == 0x0D) {
+            parse_controller_tlv(val, vlen, m);
+            break;
+        } else if (tag == 0x03 && vlen > 12) { /* SISCompressed controller */
+            uint32_t method = rd_le32(val);
+            uint64_t ulen64 = (uint64_t)rd_le32(val + 4) | ((uint64_t)rd_le32(val + 8) << 32);
+            if (method == 0 && ulen64 <= vlen - 12) {
+                parse_controller_tlv(val + 12, (size_t)ulen64, m);
+            } else if (method == 1 && ulen64 > 0 && ulen64 <= 16ULL * 1024ULL * 1024ULL) {
+                uLongf dlen = (uLongf)ulen64;
+                uint8_t *dec = malloc((size_t)dlen);
+                if (dec && uncompress(dec, &dlen, val + 12, (uLong)(vlen - 12)) == Z_OK) {
+                    parse_controller_tlv(dec, (size_t)dlen, m);
+                }
+                free(dec);
+            }
+            break;
+        }
+    }
+
+    free(raw);
+    return m->uid != 0;
+}
+
+static bool looks_like_sisx_arg(const char *s)
+{
+    if (!s || !*s) return false;
+    size_t len = strlen(s);
+    if (len >= 5 && strcasecmp(s + len - 5, ".sisx") == 0) return true;
+    if (len >= 4 && strcasecmp(s + len - 4, ".sis") == 0) return true;
+    return (access(s, F_OK) == 0);
+}
+
+static int run_uninstall_trk(bb5_trk_t *trk, const char *target, char drive_override, bool dry_run)
+{
+    if (looks_like_sisx_arg(target)) {
+        sisx_manifest_t m;
+        if (!parse_sisx_manifest(target, &m)) return -1;
+        if (is_protected_uid(m.uid)) {
+            fprintf(stderr, "[!] Refusing to uninstall protected/system UID 0x%08X.\n", m.uid);
+            sisx_manifest_free(&m);
+            return -2;
+        }
+
+        printf("[*] %s SISX '%s' (UID 0x%08X, %zu manifest entries)...\n",
+               dry_run ? "Inspecting (dry-run)" : "Uninstalling", target, m.uid, m.num_paths);
+
+        char tmp_job[64];
+        snprintf(tmp_job, sizeof(tmp_job), "/tmp/bb5h_job_%d.txt", (int)getpid());
+        FILE *jf = fopen(tmp_job, "w");
+        if (!jf) {
+            fprintf(stderr, "[!] Cannot create temp job file '%s'\n", tmp_job);
+            sisx_manifest_free(&m);
+            return -1;
+        }
+        fprintf(jf, "DRY=%d\nUID=%08x\n", dry_run ? 1 : 0, m.uid);
+        for (size_t i = 0; i < m.num_paths; i++) {
+            const char *p = m.paths[i];
+            if (p[0] == '!' && p[1] == ':') {
+                if (drive_override == 'C' || drive_override == 'E') {
+                    fprintf(jf, "DEL=%c:%s\n", drive_override, p + 2);
+                } else {
+                    fprintf(jf, "DEL=C:%s\n", p + 2);
+                    fprintf(jf, "DEL=E:%s\n", p + 2);
+                }
+            } else {
+                fprintf(jf, "DEL=%s\n", p);
+            }
+        }
+        fprintf(jf, "END\n");
+        fclose(jf);
+        sisx_manifest_free(&m);
+
+        int urc = bb5_trk_upload_file(trk, tmp_job, "C:\\data\\bb5h_in.txt");
+        unlink(tmp_job);
+        if (urc < 0) return -1;
+
+        if (launch_helper(trk, "job C:\\data\\bb5h_in.txt", false) < 0) return -1;
+        bb5_trk_listen_logs(trk, 5000);
+        return 0;
+    }
+
+    const char *hex = target;
+    if (strncasecmp(hex, "0x", 2) == 0) hex += 2;
+    if (!*hex || strlen(hex) > 8 || strspn(hex, "0123456789abcdefABCDEF") != strlen(hex)) {
+        fprintf(stderr, "[!] Expected a .sisx/.sis path or hex UID (got '%s').\n", target);
+        return -2;
+    }
+    uint32_t target_uid = (uint32_t)strtoul(hex, NULL, 16);
+    if (is_protected_uid(target_uid)) {
+        fprintf(stderr, "[!] Refusing to uninstall protected/system UID 0x%08X.\n", target_uid);
+        return -2;
+    }
+
+    char launch_args[48];
+    if (dry_run) snprintf(launch_args, sizeof(launch_args), "uninstall --dry-run %08x", target_uid);
+    else snprintf(launch_args, sizeof(launch_args), "uninstall %08x", target_uid);
+
+    printf("[*] %s package UID 0x%08X via TRK...\n",
+           dry_run ? "Inspecting (dry-run)" : "Uninstalling", target_uid);
+
+    if (launch_helper(trk, launch_args, false) < 0) return -1;
+    bb5_trk_listen_logs(trk, 5000);
+    return 0;
+}
 
 int main(int argc, char *argv[])
 {
@@ -382,6 +765,91 @@ int main(int argc, char *argv[])
     }
 
     /* ================================================================== */
+    /* 2b. Subcommand: uninstall                                          */
+    /* Syntax:                                                            */
+    /*   bb5-tools uninstall <pkg.sisx|UID> [--drive C|E] [--dry-run]     */
+    /* ================================================================== */
+    if (strcmp(argv[1], "uninstall") == 0) {
+        const char *target = NULL;
+        char drive_override = '\0';
+        bool dry_run = false;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--dry-run") == 0 || strcmp(argv[i], "-n") == 0) {
+                dry_run = true;
+            } else if ((strcmp(argv[i], "--drive") == 0 || strcmp(argv[i], "-d") == 0) && i + 1 < argc) {
+                drive_override = (char)toupper((unsigned char)argv[++i][0]);
+            } else if (!target) {
+                target = argv[i];
+            }
+        }
+        if (!target) {
+            fprintf(stderr, "Usage: %s uninstall <package.sisx|app_UID> [--drive <C|E>] [--dry-run]\n", argv[0]);
+            return 1;
+        }
+
+        bb5_trk_t trk;
+        if (bb5_trk_open(&trk, NULL, NULL) != 0) {
+            fprintf(stderr, "[!] Failed to open TRK port\n");
+            return 1;
+        }
+        if (bb5_trk_connect(&trk) != 0) {
+            fprintf(stderr, "[!] Failed to connect to TRK\n");
+            bb5_trk_close(&trk);
+            return 1;
+        }
+        int rc = run_uninstall_trk(&trk, target, drive_override, dry_run);
+        bb5_trk_close(&trk);
+        return (rc == 0) ? 0 : ((rc == -2) ? 2 : 1);
+    }
+
+    /* ================================================================== */
+    /* 2c. Subcommand: reinstall                                          */
+    /* Syntax:                                                            */
+    /*   bb5-tools reinstall <package.sisx> [--drive <C|E>]               */
+    /* ================================================================== */
+    if (strcmp(argv[1], "reinstall") == 0) {
+        const char *sis_path = NULL;
+        char target_drive = 'E';
+        char drive_override = '\0';
+        for (int i = 2; i < argc; i++) {
+            if ((strcmp(argv[i], "--drive") == 0 || strcmp(argv[i], "-d") == 0) && i + 1 < argc) {
+                target_drive = (char)toupper((unsigned char)argv[++i][0]);
+                drive_override = target_drive;
+            } else if (strcasecmp(argv[i], "E") == 0 || strcasecmp(argv[i], "E:") == 0) {
+                target_drive = 'E';
+                drive_override = 'E';
+            } else if (strcasecmp(argv[i], "C") == 0 || strcasecmp(argv[i], "C:") == 0) {
+                target_drive = 'C';
+                drive_override = 'C';
+            } else if (!sis_path) {
+                sis_path = argv[i];
+            }
+        }
+        if (!sis_path) {
+            fprintf(stderr, "Usage: %s reinstall <package.sisx> [--drive <C|E>]\n", argv[0]);
+            return 1;
+        }
+
+        bb5_trk_t trk;
+        if (bb5_trk_open(&trk, NULL, NULL) != 0) {
+            fprintf(stderr, "[!] Failed to open TRK port\n");
+            return 1;
+        }
+        if (bb5_trk_connect(&trk) != 0) {
+            fprintf(stderr, "[!] Failed to connect to TRK\n");
+            bb5_trk_close(&trk);
+            return 1;
+        }
+        int urc = run_uninstall_trk(&trk, sis_path, drive_override, false);
+        int irc = (urc == 0) ? bb5_trk_install_sis(&trk, sis_path, target_drive) : urc;
+        if (irc == 0) {
+            bb5_trk_listen_logs(&trk, 5000);
+        }
+        bb5_trk_close(&trk);
+        return (irc == 0) ? 0 : 1;
+    }
+
+    /* ================================================================== */
     /* 3. Subcommand: reboot                                              */
     /* Syntax:                                                            */
     /*   bb5-tools reboot [--kexec]                                       */
@@ -466,16 +934,16 @@ int main(int argc, char *argv[])
         uint16_t gdb_port = 0;
         uint32_t app_uid = 0;
         bool uid_requested = false;
+        bool use_helper = false;
         const char *exe_path = NULL;
-        const char *launch_args = NULL;
+        const char *launch_args = "";
         char uid_arg[11];
-        const char *uid_launcher = getenv("BB5_TRK_UID_LAUNCHER");
-        if (!uid_launcher || uid_launcher[0] == '\0')
-            uid_launcher = "C:\\sys\\bin\\bb5uidlaunch.exe";
 
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--gdb-port") == 0 && i + 1 < argc) {
                 gdb_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+            } else if (strcmp(argv[i], "--args") == 0 && i + 1 < argc) {
+                launch_args = argv[++i];
             } else if (!target) {
                 target = argv[i];
             }
@@ -520,10 +988,10 @@ int main(int argc, char *argv[])
             }
 
             if (!resolved_known) {
-                exe_path = uid_launcher;
+                use_helper = true;
                 snprintf(uid_arg, sizeof(uid_arg), "0x%08X", app_uid);
                 launch_args = uid_arg;
-                printf("[*] Resolving application UID 0x%08X through Symbian AppArc bridge...\n",
+                printf("[*] Resolving application UID 0x%08X through bb5-tools Helper...\n",
                        app_uid);
             }
         }
@@ -535,7 +1003,9 @@ int main(int argc, char *argv[])
             if (bb5_trk_connect(&trk) == 0) {
                 if (target) {
                     int launch_rc = -1;
-                    if (exe_path) {
+                    if (use_helper) {
+                        launch_rc = launch_helper(&trk, launch_args, gdb_port != 0);
+                    } else if (exe_path) {
                         /* With a GDB port we leave the inferior stopped so the
                            debugger can inspect registers/memory first. */
                         launch_rc = gdb_port

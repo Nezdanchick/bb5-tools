@@ -1,10 +1,10 @@
 # bb5-tools
 
-Host utilities and generic Symbian E32/SISX build tools for Nokia BB5 devices:
+Host utilities and native CMake Symbian E32/SISX build toolchain for Nokia BB5 devices:
 USB transport, AT commands, OBEX, App TRK/MetroTRK, crash-log access and
 guarded flash operations. Device models are detected or selected at runtime.
-The E32/SISX backend is also consumed by `bb5-loader` to keep the image
-converter and package writer in one place.
+The Symbian toolchain (`elf2e32`, `sisxgen`, `Symbian.cmake`) is also consumed
+by `bb5-loader` and third-party Symbian C/C++ ports.
 
 The platform table includes known BB5 variants, but the current hardware
 validation device is an E72. Entries for other families are not a claim that
@@ -12,62 +12,72 @@ every command has been validated on those devices.
 
 ## Build and use
 
-Requires a C compiler, pthreads and libusb 1.0 development files.
+Requires CMake (>= 3.20), a C compiler, `clang`, `ld.lld`, `llvm-ar` (or `ar`),
+pthreads, `libusb-1.0`, `zlib`, `openssl` (`libcrypto`), `libpng`, and `libjpeg`.
 
 ```sh
 make
+sudo make install
 ./build/bb5-tools info
 ./build/bb5-tools obex --push /path/to/zImage E:/linux/zImage
-./build/bb5-tools install /path/to/package.sisx
+./build/bb5-tools install /path/to/package.sisx --drive C
+./build/bb5-tools uninstall /path/to/package.sisx --drive C
+./build/bb5-tools reinstall /path/to/package.sisx --drive C
 ./build/bb5-tools logs 0x10005903
 ```
 
-Install the executable and project documentation under `/usr/local` with
-`make install` (use `sudo` if required). `PREFIX` changes the install prefix;
-`DESTDIR` stages files for packaging without writing to the live filesystem:
+Install `bb5-tools`, `elf2e32`, `sisxgen`, the CMake Symbian toolchain, runtime
+files, and documentation under `/usr/local` with `sudo make install`. `PREFIX`
+changes the install prefix; `DESTDIR` stages files for packaging without
+writing to the live filesystem:
 
 ```sh
 make install PREFIX="$HOME/.local"
 make install DESTDIR="$PWD/package-root" PREFIX=/usr
 ```
 
-The shared E32 converter and SISX packager accept project-supplied input and
-manifest files:
+### Symbian CMake Toolchain (`elf2e32` & `sisxgen`)
+
+After `sudo make install`, any C/C++ CMake project can target Symbian OS v9.x
+(9.1–9.4) and produce signed `.sisx` packages directly from standard
+`add_executable(...)` targets without Python scripts or a legacy Symbian SDK:
 
 ```sh
-make e32 E32_INPUT=build/app.elf E32_OUTPUT=build/app.exe E32_UID3=0xE0000BB5
-make sisx SISX_MANIFEST=package.json SISX_ROOT=. SISX_OUTPUT=build/app.sisx
+cmake -B build \
+  -DCMAKE_TOOLCHAIN_FILE=/usr/local/share/bb5-tools/cmake/Symbian.cmake \
+  -DSYMBIAN_OS_VERSION=9.3
+cmake --build build
 ```
 
-SISX generation also needs Python `Pillow`, `numpy`, `cryptography` and OpenSSL.
-It creates a local self-signed development certificate under the project's
-`build/cert/`; a phone may require that certificate to be trusted before it
-accepts the package.
+See [`docs/e32.md`](docs/e32.md) for full CMake target properties, `symbian_package()`
+usage, and `elf2e32` / `sisxgen` CLI documentation. It creates a persistent
+self-signed RSA-1024 development certificate under `~/.local/share/bb5-tools/cert/`
+(overridable via `SYMBIAN_CERT_DIR` / `--cert-dir`) so `make clean` does not break
+reinstalling packages on the phone.
 
 File paths are supplied explicitly; `bb5-tools` does not search sibling
 projects for kernels, packages or device-tree files. `deploy-linux` accepts
 the same explicit payload paths.
 
-`logs <app-UID>` starts any registered application through Symbian AppArc.
-Common built-in applications (Clock, Phone, Contacts, Calendar, Browser, etc.)
-are resolved immediately via host-side lookup to their ROM binaries
-(`Z:\sys\bin\...`). For third-party or custom packages, `bb5-tools` checks for
-its generic on-device bridge (`C:\sys\bin\bb5uidlaunch.exe`). If missing, it
-automatically uploads and silently installs `bb5uidlaunch.sisx` over TRK before
-launching the target process.
+`logs <app-UID>`, `uninstall <package.sisx|UID>`, and `reinstall <package.sisx>` share a
+single unified on-device helper package (`bb5helper.sisx`: `C:\sys\bin\bb5helper.exe` +
+TCB/AllFiles stage-2 `C:\sys\bin\bb5helper_tcb.exe`). Common built-in applications
+(Clock, Phone, Contacts, Calendar, Browser, etc.) are resolved immediately via host-side
+lookup to ROM (`Z:\sys\bin\...`). For custom UIDs or privileged uninstalls, if `bb5helper.exe`
+is missing, `bb5-tools` automatically uploads and silently installs `bb5helper.sisx` to `C:`
+over TRK before running the requested operation.
 
-The bridge is built autonomously with modern LLVM/Clang and Python tools
-without needing a legacy Symbian SDK or EPOCROOT:
+The helper is built autonomously with Clang, `ld.lld`, `elf2e32`, and `sisxgen`
+via the CMake Symbian toolchain without needing a legacy Symbian SDK or `EPOCROOT`:
 
 ```sh
-make uid-launcher
+make helper
 ```
 
-The executable path defaults to `C:\sys\bin\bb5uidlaunch.exe` and can be
-changed with `BB5_TRK_UID_LAUNCHER`. The SISX defaults to
-`device/uid-launcher/build/bb5uidlaunch.sisx`; set
-`BB5_TRK_UID_LAUNCHER_SIS` to use another package. `make install` stages
-`bb5uidlaunch.sisx` under `/usr/local/share/bb5-tools/` for automatic deployment.
+The executable path defaults to `C:\sys\bin\bb5helper.exe` and can be changed with
+`BB5_TRK_HELPER`. The SISX defaults to `device/helper/build/bb5helper.sisx`; set
+`BB5_TRK_HELPER_SIS` to use another package. `make install` stages `bb5helper.sisx`
+under `/usr/local/share/bb5-tools/` for automatic deployment.
 
 ## App TRK
 

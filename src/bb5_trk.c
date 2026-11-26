@@ -582,6 +582,7 @@ static int trk_probe_port(bb5_trk_t *trk, const char *port_path)
 int bb5_trk_open(bb5_trk_t *trk, bb5_context_t *ctx, const char *preferred_port)
 {
     signal(SIGINT, trk_sigint_handler);
+    signal(SIGTERM, trk_sigint_handler);
     g_trk_running = true;
     memset(trk, 0, sizeof(*trk));
     trk->tty_fd = -1;
@@ -670,6 +671,14 @@ int bb5_trk_open(bb5_trk_t *trk, bb5_context_t *ctx, const char *preferred_port)
 void bb5_trk_close(bb5_trk_t *trk)
 {
     if (trk->transport == TRK_TRANSPORT_TTY && trk->tty_fd >= 0) {
+        if (trk->connected) {
+            uint8_t disc[2] = { TRK_CMD_DISCONNECT, trk->seq_id++ };
+            uint8_t resp[TRK_MAX_PAYLOAD];
+            if (bb5_trk_send_packet(trk, disc, sizeof(disc)) == 0) {
+                trk_recv_response(trk, disc[1], resp, sizeof(resp), 300);
+            }
+            trk->connected = false;
+        }
         close(trk->tty_fd);
         trk->tty_fd = -1;
     }
@@ -1008,7 +1017,7 @@ int bb5_trk_upload_file(bb5_trk_t *trk, const char *local_path, const char *remo
     /* Mute packet hex dumps during file upload */
     int saved_verbose = trk->verbose;
     bool saved_probing = trk->probing;
-    trk->verbose = 0;
+    trk->verbose = (getenv("BB5_TRK_VERBOSE") != NULL) ? 1 : 0;
     trk->probing = false;
 
     printf("[*] Uploading '%s' (%ld bytes) -> '%s' via TRK...\n", local_path, file_size, remote_path);
@@ -1221,7 +1230,19 @@ int bb5_trk_download_file(bb5_trk_t *trk, const char *remote_path, const char *l
         fflush(stdout);
     }
 
-    trk_close_file(trk, handle);
+    if (trk_close_file(trk, handle) < 0) {
+        /* Some AppTRK versions reject non-zero FAT timestamps on read-only handles */
+        uint8_t zclose[10] = {
+            TRK_CMD_CLOSE_FILE, trk->seq_id++,
+            (uint8_t)((handle >> 24) & 0xFF), (uint8_t)((handle >> 16) & 0xFF),
+            (uint8_t)((handle >> 8) & 0xFF),  (uint8_t)(handle & 0xFF),
+            0, 0, 0, 0
+        };
+        uint8_t cresp[TRK_MAX_PAYLOAD];
+        if (bb5_trk_send_packet(trk, zclose, sizeof(zclose)) >= 0) {
+            (void)trk_recv_response(trk, zclose[1], cresp, sizeof(cresp), 2000);
+        }
+    }
     return 0;
 }
 
@@ -1424,7 +1445,7 @@ int bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path, char target_drive)
 
     printf("[*] Triggering silent background installation to drive %c: via TRK (kDSInstallFile 0x4D)...\n", drv);
 
-    trk->verbose = 0;
+    trk->verbose = (getenv("BB5_TRK_VERBOSE") != NULL) ? 1 : 0;
     trk->probing = false;
 
     /* TrkInstallFile 0x4D wire format: Drive byte 'C'/'E', uint16 length, path */
@@ -1470,6 +1491,8 @@ int bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path, char target_drive)
             fprintf(stderr, "    (Certificate / Security Error: package signature rejected)\n");
         } else if (resp[2] == 0xF8) {
             fprintf(stderr, "    (Capabilities Error: package requests disallowed capabilities)\n");
+        } else if (resp[2] == 0x20) {
+            fprintf(stderr, "    (Possible causes: target drive %c: not ready / no MicroSD, SISX format error, or certificate mismatch with an already-installed package)\n", drv);
         }
         return -1;
     }
@@ -1630,21 +1653,27 @@ int bb5_trk_listen_logs(bb5_trk_t *trk, int timeout_ms)
         printf("[*] Listening for TRK telemetry (%d s)...\n\n", timeout_ms / 1000);
 
     signal(SIGINT, trk_sigint_handler);
+    signal(SIGTERM, trk_sigint_handler);
     g_trk_running = true;
     trk->probing = false;
     trk->verbose = 0;
 
     uint8_t pkt[TRK_MAX_PAYLOAD];
-    int elapsed = 0;
+    struct timespec ts_now;
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    int64_t now_ms = (int64_t)ts_now.tv_sec * 1000LL + ts_now.tv_nsec / 1000000LL;
+    int64_t deadline_ms = (timeout_ms >= 0) ? (now_ms + timeout_ms) : 0;
 
     while (g_trk_running) {
         int wait_ms = 500;
         if (timeout_ms >= 0) {
-            if (elapsed >= timeout_ms) break;
-            if (wait_ms > timeout_ms - elapsed) wait_ms = timeout_ms - elapsed;
+            clock_gettime(CLOCK_MONOTONIC, &ts_now);
+            now_ms = (int64_t)ts_now.tv_sec * 1000LL + ts_now.tv_nsec / 1000000LL;
+            if (now_ms >= deadline_ms) break;
+            int64_t rem = deadline_ms - now_ms;
+            if (wait_ms > rem) wait_ms = (int)rem;
         }
         int len = bb5_trk_recv_packet(trk, pkt, sizeof(pkt), wait_ms);
-        if (timeout_ms >= 0) elapsed += wait_ms;
         if (len <= 0) continue;
 
         /* Check if packet is raw ASCII text from RDebug / console */
@@ -1749,6 +1778,15 @@ int bb5_trk_listen_logs(bb5_trk_t *trk, int timeout_ms)
             fflush(stdout);
             uint8_t ack_payload[3] = { TRK_CMD_REPLY_ACK, pkt[1], TRK_ERR_NONE };
             (void)bb5_trk_send_packet(trk, ack_payload, sizeof(ack_payload));
+            if (cmd == 0xA1 && timeout_ms >= 0 && len >= 12 && trk->active_pid != 0) {
+                uint32_t del_pid = ((uint32_t)pkt[8] << 24) | ((uint32_t)pkt[9] << 16) |
+                                   ((uint32_t)pkt[10] << 8) | pkt[11];
+                if (del_pid == trk->active_pid) {
+                    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+                    int64_t soon = (int64_t)ts_now.tv_sec * 1000LL + ts_now.tv_nsec / 1000000LL + 100;
+                    if (soon < deadline_ms) deadline_ms = soon;
+                }
+            }
         } else if (cmd == TRK_CMD_NOTIFY_STOPPED) {
             /*
              * 0x90 / 0x91: Process / Thread Stopped or Kernel Panic
@@ -2026,6 +2064,7 @@ static int trk_gdb_resume(bb5_trk_t *trk, int fd, uint8_t cmd, uint32_t step_pc)
 int bb5_trk_gdb_proxy(bb5_trk_t *trk, uint16_t port)
 {
     signal(SIGINT, trk_sigint_handler);
+    signal(SIGTERM, trk_sigint_handler);
     g_trk_running = true;
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);

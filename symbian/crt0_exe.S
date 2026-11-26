@@ -1,5 +1,5 @@
 /*
- * startup.S — Symbian OS v9 (EKA2) ARM Process Entry Point for bb5uidlaunch
+ * crt0_exe.S — Symbian OS v9 (EKA2) ARM Process Entry Point
  * SPDX-License-Identifier: GPL-2.0-only
  */
 
