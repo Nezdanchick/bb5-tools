@@ -44,23 +44,24 @@ static void print_usage(const char *prog)
            "  %s obex --get <remote_path> <local_file>\n"
            "  %s obex --rm <remote_path>\n"
            "  %s obex --ls [remote_path]\n"
-           "  %s install <package.sisx> [--drive <C|E>] [--port <path>]\n"
+           "  %s install <package.sisx> [--drive <C|E>]\n"
            "  %s deploy-linux <zImage> <dtb> <initramfs> [cmdline]\n"
            "  %s reboot [--kexec]\n"
            "  %s disarm\n"
-           "  %s logs [app_UID|executable_path] [--port <path>]\n"
+           "  %s debug [app_UID|executable_path] [--gdb-port <port>]\n"
            "  %s flash <image.bin> <partition> [--dead-mode]\n"
            "  %s flash-dump <dump.dmp> [partition|all-safe] [--dead-mode]\n\n"
            "Examples:\n"
            "  %s info\n"
            "  %s obex --push build/zImage E:/linux/zImage\n"
            "  %s install build/package.sisx --drive E\n"
-           "  %s logs 0x10005903\n"
-           "  %s logs E:\\sys\\bin\\application.exe\n"
+           "  %s debug 0x10005903\n"
+           "  %s debug E:\\sys\\bin\\application.exe\n"
+           "  %s debug --gdb-port 3333 0xE72F2C8F\n"
            "  %s flash-dump full_nand.dmp all-safe --dead-mode\n\n"
            "Legacy options are also available; use --help for the command list.\n",
            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-           prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+           prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 typedef struct {
@@ -212,33 +213,27 @@ int main(int argc, char *argv[])
     /* ================================================================== */
     if (strcmp(argv[1], "cat") == 0 || strcmp(argv[1], "pull") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "Usage: %s %s <remote_path> %s[--port <port>]\n",
+            fprintf(stderr, "Usage: %s %s <remote_path> %s\n",
                     argv[0], argv[1], strcmp(argv[1], "pull") == 0 ? "<local_path> " : "");
             return 1;
         }
 
         const char *remote_path = argv[2];
         const char *local_path = (strcmp(argv[1], "cat") == 0) ? "-" : NULL;
-        const char *preferred_port = NULL;
 
         int arg_idx = 3;
         if (strcmp(argv[1], "pull") == 0) {
             if (argc < 4) {
-                fprintf(stderr, "Usage: %s pull <remote_path> <local_path> [--port <port>]\n", argv[0]);
+                fprintf(stderr, "Usage: %s pull <remote_path> <local_path>\n", argv[0]);
                 return 1;
             }
             local_path = argv[3];
             arg_idx = 4;
         }
-
-        for (int i = arg_idx; i < argc; i++) {
-            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-                preferred_port = argv[++i];
-            }
-        }
+        (void)arg_idx;
 
         bb5_trk_t trk;
-        if (bb5_trk_open(&trk, NULL, preferred_port) != 0) {
+        if (bb5_trk_open(&trk, NULL, NULL) != 0) {
             fprintf(stderr, "[!] Failed to open TRK port\n");
             return 1;
         }
@@ -260,22 +255,15 @@ int main(int argc, char *argv[])
     /* ================================================================== */
     if (strcmp(argv[1], "push") == 0) {
         if (argc < 4) {
-            fprintf(stderr, "Usage: %s push <local_path> <remote_path> [--port <port>]\n", argv[0]);
+            fprintf(stderr, "Usage: %s push <local_path> <remote_path>\n", argv[0]);
             return 1;
         }
 
         const char *local_path = argv[2];
         const char *remote_path = argv[3];
-        const char *preferred_port = NULL;
-
-        for (int i = 4; i < argc; i++) {
-            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-                preferred_port = argv[++i];
-            }
-        }
 
         bb5_trk_t trk;
-        if (bb5_trk_open(&trk, NULL, preferred_port) != 0) {
+        if (bb5_trk_open(&trk, NULL, NULL) != 0) {
             fprintf(stderr, "[!] Failed to open TRK port\n");
             return 1;
         }
@@ -297,27 +285,20 @@ int main(int argc, char *argv[])
     /* ================================================================== */
     if (strcmp(argv[1], "peek") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "Usage: %s peek <addr> [len] [--port <port>]\n", argv[0]);
+            fprintf(stderr, "Usage: %s peek <addr> [len]\n", argv[0]);
             return 1;
         }
 
         uint32_t addr = (uint32_t)strtoul(argv[2], NULL, 0);
         uint16_t length = 64;
-        const char *preferred_port = NULL;
 
         int idx = 3;
         if (idx < argc && argv[idx][0] != '-') {
             length = (uint16_t)strtoul(argv[idx++], NULL, 0);
         }
 
-        for (int i = idx; i < argc; i++) {
-            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-                preferred_port = argv[++i];
-            }
-        }
-
         bb5_trk_t trk;
-        if (bb5_trk_open(&trk, NULL, preferred_port) != 0 || bb5_trk_connect(&trk) != 0) {
+        if (bb5_trk_open(&trk, NULL, NULL) != 0 || bb5_trk_connect(&trk) != 0) {
             fprintf(stderr, "[!] TRK connection failed\n");
             return 1;
         }
@@ -355,20 +336,15 @@ int main(int argc, char *argv[])
     /* ================================================================== */
     if (strcmp(argv[1], "install") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "Usage: %s install <package.sisx> [--drive <C|E>] [--port <port>]\n", argv[0]);
+            fprintf(stderr, "Usage: %s install <package.sisx> [--drive <C|E>]\n", argv[0]);
             return 1;
         }
 
         const char *sis_path = NULL;
-        const char *preferred_port = NULL;
         char target_drive = 'E';
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--drive") == 0 || strcmp(argv[i], "-d") == 0) {
                 if (i + 1 < argc) target_drive = (char)toupper((unsigned char)argv[++i][0]);
-            } else if (strcmp(argv[i], "--port") == 0) {
-                if (i + 1 < argc) preferred_port = argv[++i];
-            } else if (strncmp(argv[i], "/dev/", 5) == 0) {
-                preferred_port = argv[i];
             } else if (strcasecmp(argv[i], "E") == 0 || strcasecmp(argv[i], "E:") == 0) {
                 target_drive = 'E';
             } else if (strcasecmp(argv[i], "C") == 0 || strcasecmp(argv[i], "C:") == 0) {
@@ -385,7 +361,7 @@ int main(int argc, char *argv[])
 
         /* Attempt 1: Native App TRK Silent Installation (Matching Nokia Qt Creator runonphone) */
         bb5_trk_t trk;
-        if (bb5_trk_open(&trk, NULL, preferred_port) == 0) {
+        if (bb5_trk_open(&trk, NULL, NULL) == 0) {
             if (bb5_trk_connect(&trk) == 0) {
                 int trk_rc = bb5_trk_install_sis(&trk, sis_path, target_drive);
                 if (trk_rc == 0) {
@@ -398,11 +374,6 @@ int main(int argc, char *argv[])
                 return trk_rc;
             }
             bb5_trk_close(&trk);
-        }
-
-        if (preferred_port) {
-            fprintf(stderr, "[!] App TRK installation failed on %s. Refusing OBEX fallback to protect CDC-ACM connection.\n", preferred_port);
-            return 1;
         }
 
         /* Do NOT touch OBEX automatically - it resets USB interfaces and crashes App TRK on the phone */
@@ -488,11 +459,11 @@ int main(int argc, char *argv[])
     }
 
     /* ================================================================== */
-    /* 6. Subcommand: logs [UID|exe_path] [--port <path>]                 */
+    /* 6. Subcommand: debug [UID|exe_path] [--gdb-port <port>]            */
     /* ================================================================== */
-    if (strcmp(argv[1], "logs") == 0) {
+    if (strcmp(argv[1], "debug") == 0 || strcmp(argv[1], "logs") == 0) {
         const char *target = NULL;
-        const char *preferred_port = NULL;
+        uint16_t gdb_port = 0;
         uint32_t app_uid = 0;
         bool uid_requested = false;
         const char *exe_path = NULL;
@@ -503,10 +474,8 @@ int main(int argc, char *argv[])
             uid_launcher = "C:\\sys\\bin\\bb5uidlaunch.exe";
 
         for (int i = 2; i < argc; i++) {
-            if (strncmp(argv[i], "/dev/", 5) == 0) {
-                preferred_port = argv[i];
-            } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-                preferred_port = argv[++i];
+            if (strcmp(argv[i], "--gdb-port") == 0 && i + 1 < argc) {
+                gdb_port = (uint16_t)strtoul(argv[++i], NULL, 10);
             } else if (!target) {
                 target = argv[i];
             }
@@ -561,13 +530,17 @@ int main(int argc, char *argv[])
 
         /* Try discovered USB serial ports without USB reset or AT commands. */
         bb5_trk_t trk;
-        int tty_rc = bb5_trk_open(&trk, NULL, preferred_port);
+        int tty_rc = bb5_trk_open(&trk, NULL, NULL);
         if (tty_rc == 0) {
             if (bb5_trk_connect(&trk) == 0) {
                 if (target) {
                     int launch_rc = -1;
                     if (exe_path) {
-                        launch_rc = bb5_trk_launch(&trk, exe_path, launch_args);
+                        /* With a GDB port we leave the inferior stopped so the
+                           debugger can inspect registers/memory first. */
+                        launch_rc = gdb_port
+                            ? bb5_trk_launch_stopped(&trk, exe_path, launch_args)
+                            : bb5_trk_launch(&trk, exe_path, launch_args);
                         if (launch_rc < 0) {
                             char alt_path[128];
                             if (exe_path[0] == 'E' || exe_path[0] == 'e') {
@@ -579,7 +552,9 @@ int main(int argc, char *argv[])
                             }
                             if (alt_path[0]) {
                                 printf("[*] Trying alternate path '%s'...\n", alt_path);
-                                launch_rc = bb5_trk_launch(&trk, alt_path, launch_args);
+                                launch_rc = gdb_port
+                                    ? bb5_trk_launch_stopped(&trk, alt_path, launch_args)
+                                    : bb5_trk_launch(&trk, alt_path, launch_args);
                             }
                         }
                     }
@@ -587,7 +562,11 @@ int main(int argc, char *argv[])
                         fprintf(stderr, "[!] Launch via TRK returned error. Proceeding to listen for logs...\n");
                     }
                 }
-                bb5_trk_listen_logs(&trk, -1);
+                if (gdb_port) {
+                    bb5_trk_gdb_proxy(&trk, gdb_port);
+                } else {
+                    bb5_trk_listen_logs(&trk, -1);
+                }
                 bb5_trk_close(&trk);
                 return 0;
             }
@@ -689,6 +668,7 @@ int main(int argc, char *argv[])
         {"cmd",              required_argument, NULL, 'T'},
         {"install-sis",      required_argument, NULL, 'U'},
         {"install",          required_argument, NULL, 'U'},
+        {"debug",            no_argument,       NULL, 'G'},
         {"logs",             no_argument,       NULL, 'G'},
         {"list-partitions",  no_argument,       NULL, 'L'},
         {"dump-all",         no_argument,       NULL, 'A'},

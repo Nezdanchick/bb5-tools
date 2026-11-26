@@ -29,6 +29,10 @@
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <limits.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
 
 #include "bb5_trk.h"
 #include "bb5_common.h"
@@ -1519,10 +1523,10 @@ static int trk_create_process_cmd(bb5_trk_t *trk, const char *path, const char *
 }
 
 /*
- * Launches an executable on Symbian OS via TRK supervisor
- * (kDSCreateProcess 0x40 → kDSReplyACK → kDSContinue 0x18).
+ * Create a process on Symbian OS via TRK (kDSCreateProcess 0x40) and store
+ * the returned PID/TID. The new process is left STOPPED at its entry point.
  */
-int bb5_trk_launch(bb5_trk_t *trk, const char *exe_path, const char *arguments)
+static int trk_create_process(bb5_trk_t *trk, const char *exe_path, const char *arguments)
 {
     if (!exe_path || exe_path[0] == '\0') {
         fprintf(stderr, "[!] No executable path supplied for TRK CreateProcess.\n");
@@ -1531,75 +1535,58 @@ int bb5_trk_launch(bb5_trk_t *trk, const char *exe_path, const char *arguments)
 
     if (!arguments) arguments = "";
 
-    printf("[*] Launching '%s'%s%s via TRK supervisor...\n", exe_path,
+    printf("[*] Creating '%s'%s%s via TRK supervisor (stopped)...\n", exe_path,
            arguments[0] ? " " : "", arguments[0] ? arguments : "");
 
     uint8_t resp[TRK_MAX_PAYLOAD];
     int len = trk_create_process_cmd(trk, exe_path, arguments, resp, sizeof(resp));
 
-    /* If initial attempt with path failed, also try with bare filename */
+    /* If the initial attempt with the full path failed, retry with bare name. */
     if (len >= 3 && resp[0] == TRK_CMD_REPLY_ACK && resp[2] != TRK_ERR_NONE) {
         const char *base = strrchr(exe_path, '\\');
         if (!base) base = strrchr(exe_path, '/');
         if (base && *(base + 1)) {
-            const char *bare_name = base + 1;
-            printf("[*] Path '%s' returned 0x%02X; trying bare executable name '%s'...\n",
-                   exe_path, resp[2], bare_name);
-            len = trk_create_process_cmd(trk, bare_name, arguments, resp, sizeof(resp));
+            printf("[*] Path '%s' returned 0x%02X; trying bare name '%s'...\n",
+                   exe_path, resp[2], base + 1);
+            len = trk_create_process_cmd(trk, base + 1, arguments, resp, sizeof(resp));
         }
     }
-    if (len < 3 || resp[0] != TRK_CMD_REPLY_ACK) {
-        if (len >= 2) {
-            fprintf(stderr, "[!] CreateProcess expected ACK 0x80, got opcode 0x%02X token 0x%02X",
-                    resp[0], resp[1]);
-            if (resp[0] == TRK_CMD_REPLY_NAK && len >= 3)
-                fprintf(stderr, " error 0x%02X", resp[2]);
-            fputc('\n', stderr);
-            fprintf(stderr, "    RX:");
-            for (int i = 0; i < len; i++) fprintf(stderr, " %02X", resp[i]);
-            fputc('\n', stderr);
-        } else {
-            fprintf(stderr, "[!] CreateProcess timed out waiting for response.\n");
-        }
+    if (len < 3 || resp[0] != TRK_CMD_REPLY_ACK || resp[2] != TRK_ERR_NONE) {
+        fprintf(stderr, "[!] CreateProcess failed: error 0x%02X\n",
+                len >= 3 ? resp[2] : 0xFF);
         return -1;
     }
 
-    if (resp[2] != TRK_ERR_NONE) {
-        fprintf(stderr, "[!] CreateProcess error from TRK: 0x%02X (%s)", resp[2], trk_error_name(resp[2]));
-        if (len >= 7) {
-            int32_t os_err = (int32_t)((resp[3] << 24) | (resp[4] << 16) | (resp[5] << 8) | resp[6]);
-            fprintf(stderr, " [OS error: %d / 0x%08X]", os_err, (uint32_t)os_err);
-        } else if (len > 3) {
-            fprintf(stderr, " (data:");
-            for (int i = 3; i < len; i++) fprintf(stderr, " %02X", resp[i]);
-            fprintf(stderr, ")");
-        }
-        fputc('\n', stderr);
-        if (resp[2] == 0x20) {
-            fprintf(stderr,
-                    "[i] TRK 0x20 (KErrGeneral / KErrPermissionDenied) means MetroTRK could not\n"
-                    "    create the process. For a caps-All binary such as bb5loader.exe this is\n"
-                    "    expected: the TRK daemon runs with developer privileges (no TCB), so it\n"
-                    "    cannot spawn a more-privileged child, and an uninstalled package also\n"
-                    "    reports 0x20. Use the autonomous SWInstall path instead:\n"
-                    "      bb5-tools install bb5-loader/build/bb5loader.sisx --drive E\n"
-                    "    SWInstall runs with TCB/All and auto-launches the loader via EOpRun.\n");
-        }
-        return -1;
-    }
-
-    if (len >= 11) {
+    if (len >= 19) {
+        trk->active_pid = (uint32_t)((resp[3] << 24) | (resp[4] << 16) | (resp[5] << 8) | resp[6]);
+        trk->active_tid = (uint32_t)((resp[7] << 24) | (resp[8] << 16) | (resp[9] << 8) | resp[10]);
+        trk->active_codeseg = (uint32_t)((resp[11] << 24) | (resp[12] << 16) | (resp[13] << 8) | resp[14]);
+        trk->active_dataseg = (uint32_t)((resp[15] << 24) | (resp[16] << 16) | (resp[17] << 8) | resp[18]);
+        printf("[+] Process created: PID=0x%08X TID=0x%08X CODESEG=0x%08X DATASEG=0x%08X\n",
+               trk->active_pid, trk->active_tid, trk->active_codeseg, trk->active_dataseg);
+    } else if (len >= 11) {
         trk->active_pid = (uint32_t)((resp[3] << 24) | (resp[4] << 16) | (resp[5] << 8) | resp[6]);
         trk->active_tid = (uint32_t)((resp[7] << 24) | (resp[8] << 16) | (resp[9] << 8) | resp[10]);
         printf("[+] Process created: PID=0x%08X TID=0x%08X\n", trk->active_pid, trk->active_tid);
     } else {
         printf("[+] Process created!\n");
     }
+    return 0;
+}
+
+/*
+ * Launches an executable on Symbian OS via TRK supervisor
+ * (kDSCreateProcess 0x40 → kDSReplyACK → kDSContinue 0x18).
+ */
+int bb5_trk_launch(bb5_trk_t *trk, const char *exe_path, const char *arguments)
+{
+    if (trk_create_process(trk, exe_path, arguments) < 0) return -1;
 
     /*
      * Symbian creates the inferior in stopped state.
      * Resume execution via kDSContinue (0x18) with PID and TID.
      */
+    uint8_t resp[TRK_MAX_PAYLOAD];
     uint8_t cont[16];
     size_t cidx = 0;
     cont[cidx++] = TRK_CMD_RESUME; /* 0x18 */
@@ -1622,6 +1609,14 @@ int bb5_trk_launch(bb5_trk_t *trk, const char *exe_path, const char *arguments)
     printf("[+] Process execution resumed!\n\n");
 
     return 0;
+}
+
+/*
+ * Create a process and leave it STOPPED for the GDB stub to inspect.
+ */
+int bb5_trk_launch_stopped(bb5_trk_t *trk, const char *exe_path, const char *arguments)
+{
+    return trk_create_process(trk, exe_path, arguments);
 }
 
 /*
@@ -1811,5 +1806,448 @@ int bb5_trk_listen_logs(bb5_trk_t *trk, int timeout_ms)
     }
 
     printf("\n[*] Disconnecting from App TRK...\n");
+    return 0;
+}
+
+/* ========================================================================= */
+/* GDB Remote Serial Protocol bridge                                        */
+/*                                                                          */
+/* Exposes the MetroTRK debugger as a GDB stub on a local TCP port.         */
+/* The wire protocol is the GDB Remote Serial Protocol (RSP); the TRK       */
+/* protocol (0x10..0x1c) is spoken over the serial tty.  Message formats    */
+/* are taken from Qt Creator's SymbianAdapter (TrkGdbAdapter).             */
+/* ========================================================================= */
+
+#define TRK_REG_COUNT 16
+
+static uint8_t gdb_csum(const uint8_t *d, size_t n)
+{
+    uint8_t s = 0;
+    for (size_t i = 0; i < n; i++) s += d[i];
+    return s;
+}
+
+static int gdb_sock_write_all(int fd, const void *buf, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) return -1;
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+/* Send a GDB reply: +$<data>#<checksum> (the '+' is the packet ACK). */
+static int gdb_send(int fd, const uint8_t *data, size_t n)
+{
+    uint8_t cs = gdb_csum(data, n);
+    uint8_t pfx[2] = { '+', '$' };
+    if (gdb_sock_write_all(fd, pfx, 2) < 0) return -1;
+    if (n > 0 && gdb_sock_write_all(fd, data, n) < 0) return -1;
+    char end[3];
+    end[0] = '#';
+    end[1] = "0123456789abcdef"[cs >> 4];
+    end[2] = "0123456789abcdef"[cs & 0xf];
+    if (gdb_sock_write_all(fd, end, 3) < 0) return -1;
+    return 0;
+}
+
+static int gdb_send_str(int fd, const char *s)
+{
+    return gdb_send(fd, (const uint8_t *)s, strlen(s));
+}
+
+static int gdb_send_hex(int fd, const uint8_t *bin, size_t n)
+{
+    static const char hexd[] = "0123456789abcdef";
+    uint8_t *hex = (uint8_t *)malloc(n * 2 + 1);
+    if (!hex) return -1;
+    for (size_t i = 0; i < n; i++) {
+        hex[i * 2] = (uint8_t)hexd[bin[i] >> 4];
+        hex[i * 2 + 1] = (uint8_t)hexd[bin[i] & 0xf];
+    }
+    hex[n * 2] = 0;
+    int r = gdb_send(fd, hex, n * 2);
+    free(hex);
+    return r;
+}
+
+/* Read one GDB packet. Returns the command length (payload, NUL-terminated),
+   or -1 on EOF/error. A bare 0x03 (interrupt) is returned as a 1-byte command. */
+/* Read one byte with a 500 ms poll so Ctrl+C (SIGINT -> g_trk_running=false)
+   can break out of the blocking read. Returns 1 on data, 0 on poll timeout,
+   -1 on error/EOF. */
+static int gdb_read_byte(int fd, uint8_t *c)
+{
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(fd, &fds);
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };
+    int sel = select(fd + 1, &fds, NULL, NULL, &tv);
+    if (sel < 0) return (errno == EINTR) ? 0 : -1;
+    if (sel == 0) return 0;
+    ssize_t r = read(fd, c, 1);
+    if (r <= 0) return -1;
+    return 1;
+}
+
+static int gdb_read_packet(int fd, uint8_t *out, size_t cap)
+{
+    size_t pos = 0;
+    int in_packet = 0;
+    for (;;) {
+        uint8_t c;
+        int r = gdb_read_byte(fd, &c);
+        if (r < 0) return -1;
+        if (r == 0) {
+            if (!g_trk_running) return -1;
+            continue;
+        }
+        if (!in_packet) {
+            if (c == '$') { in_packet = 1; pos = 0; continue; }
+            if (c == 0x03) { out[0] = 0x03; return 1; }
+            continue; /* skip '+'/'-' acks */
+        }
+        if (c == '#') {
+            uint8_t cs[2];
+            if (gdb_read_byte(fd, &cs[0]) != 1 || gdb_read_byte(fd, &cs[1]) != 1)
+                return -1;
+            out[pos] = 0;
+            return (int)pos;
+        }
+        if (pos + 1 >= cap) return -1;
+        out[pos++] = c;
+    }
+}
+
+/* Read all registers via TRK 0x12. Output is 26 registers * 4 bytes, each
+   little-endian (the byte order GDB expects). */
+static int trk_gdb_read_regs(bb5_trk_t *trk, uint8_t *out)
+{
+    uint8_t pkt[32];
+    size_t idx = 0;
+    pkt[idx++] = TRK_CMD_READ_REGISTERS; /* 0x12 */
+    uint8_t token = trk->seq_id++;
+    pkt[idx++] = token;
+    pkt[idx++] = 0x00; /* register set */
+    pkt[idx++] = 0x00; /* first (hi) */
+    pkt[idx++] = 0x00; /* first (lo) */
+    pkt[idx++] = 0x00; /* last (hi) */
+    pkt[idx++] = (uint8_t)(TRK_REG_COUNT - 1); /* last (lo) */
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 24) & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 16) & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 8) & 0xff);
+    pkt[idx++] = (uint8_t)(trk->active_pid & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 24) & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 16) & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 8) & 0xff);
+    pkt[idx++] = (uint8_t)(trk->active_tid & 0xff);
+
+    if (bb5_trk_send_packet(trk, pkt, idx) < 0) return -1;
+
+    uint8_t resp[TRK_MAX_PAYLOAD];
+    int len = trk_recv_response(trk, token, resp, sizeof(resp), 3000);
+    if (len < 3 || resp[0] != TRK_CMD_REPLY_ACK || resp[2] != TRK_ERR_NONE) {
+        fprintf(stderr, "[!] TRK ReadRegisters failed: len=%d op=0x%02X err=0x%02X\n",
+                len, len >= 1 ? resp[0] : 0xFF, len >= 3 ? resp[2] : 0xFF);
+        return -1;
+    }
+    fprintf(stderr, "[*] ReadRegisters OK: %d bytes\n", len);
+
+    /* resp[3..] = registers, big-endian. Reverse to little-endian for GDB. */
+    const uint8_t *d = resp + 3;
+    for (int i = 0; i < TRK_REG_COUNT; i++) {
+        out[i * 4 + 0] = d[3];
+        out[i * 4 + 1] = d[2];
+        out[i * 4 + 2] = d[1];
+        out[i * 4 + 3] = d[0];
+        d += 4;
+    }
+    return 0;
+}
+
+/* Continue (0x18) or Step (0x19). After the command is acknowledged we wait
+   for a 0x90 (NotifyStopped) and report the stop to GDB. */
+static int trk_gdb_resume(bb5_trk_t *trk, int fd, uint8_t cmd, uint32_t step_pc)
+{
+    uint8_t pkt[32];
+    size_t idx = 0;
+    pkt[idx++] = cmd;
+    uint8_t token = trk->seq_id++;
+    pkt[idx++] = token;
+    if (cmd == TRK_CMD_STEP) {
+        /* Step (0x19): options, start address, end address, pid, tid. */
+        pkt[idx++] = 0x01; /* options */
+        pkt[idx++] = (uint8_t)((step_pc >> 24) & 0xff);
+        pkt[idx++] = (uint8_t)((step_pc >> 16) & 0xff);
+        pkt[idx++] = (uint8_t)((step_pc >> 8) & 0xff);
+        pkt[idx++] = (uint8_t)(step_pc & 0xff);
+        pkt[idx++] = 0xff; pkt[idx++] = 0xff; pkt[idx++] = 0xff; pkt[idx++] = 0xff; /* end = -1 */
+    }
+    /* Continue (0x18) uses the short form: pid, tid (matches bb5_trk_launch). */
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 24) & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 16) & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_pid >> 8) & 0xff);
+    pkt[idx++] = (uint8_t)(trk->active_pid & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 24) & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 16) & 0xff);
+    pkt[idx++] = (uint8_t)((trk->active_tid >> 8) & 0xff);
+    pkt[idx++] = (uint8_t)(trk->active_tid & 0xff);
+
+    if (bb5_trk_send_packet(trk, pkt, idx) < 0) { gdb_send_str(fd, "E01"); return -1; }
+
+    /* Wait for ACK, then for the stop notification. */
+    uint8_t resp[TRK_MAX_PAYLOAD];
+    if (trk_recv_response(trk, token, resp, sizeof(resp), 3000) < 0) {
+        gdb_send_str(fd, "E01");
+        return -1;
+    }
+    /* Now wait for NotifyStopped (0x90) or NotifyException (0x91). */
+    for (int i = 0; i < 200 && g_trk_running; i++) {
+        int len = bb5_trk_recv_packet(trk, resp, sizeof(resp), 100);
+        if (len < 2) continue;
+        if (resp[0] == TRK_CMD_NOTIFY_STOPPED || resp[0] == TRK_CMD_NOTIFY_EXCEPTION) {
+            uint8_t ack[] = { TRK_CMD_REPLY_ACK, resp[1], TRK_ERR_NONE };
+            bb5_trk_send_packet(trk, ack, sizeof(ack));
+            gdb_send_str(fd, "S05");
+            return 0;
+        }
+        if (resp[0] == TRK_CMD_REPLY_ACK && resp[1] == token) {
+            gdb_send_str(fd, "S05");
+            return 0;
+        }
+    }
+    gdb_send_str(fd, "S05");
+    return 0;
+}
+
+int bb5_trk_gdb_proxy(bb5_trk_t *trk, uint16_t port)
+{
+    signal(SIGINT, trk_sigint_handler);
+    g_trk_running = true;
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) {
+        perror("socket");
+        return -1;
+    }
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        close(srv);
+        return -1;
+    }
+    if (listen(srv, 1) < 0) {
+        perror("listen");
+        close(srv);
+        return -1;
+    }
+
+    fprintf(stderr, "[*] GDB stub listening on 127.0.0.1:%u (target remote :%u)\n", port, port);
+    fprintf(stderr, "[*] Waiting for GDB connection (Ctrl+C to stop)...\n");
+
+    /* Poll accept() so Ctrl+C can break out of the blocking wait. */
+    int cli = -1;
+    while (g_trk_running && cli < 0) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(srv, &fds);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };
+        int sel = select(srv + 1, &fds, NULL, NULL, &tv);
+        if (sel < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (sel == 0) continue;
+        cli = accept(srv, NULL, NULL);
+    }
+    if (cli < 0) {
+        fprintf(stderr, "[*] GDB stub stopped.\n");
+        close(srv);
+        return 0;
+    }
+    int nodelay = 1;
+    setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    fprintf(stderr, "[+] GDB connected.\n");
+
+    uint8_t regs[TRK_REG_COUNT * 4];
+    memset(regs, 0, sizeof(regs));
+    uint8_t cmd[512];
+
+    while (g_trk_running) {
+        int clen = gdb_read_packet(cli, cmd, sizeof(cmd));
+        if (clen < 0) break;
+
+        /* interrupt */
+        if (clen == 1 && cmd[0] == 0x03) {
+            uint8_t pkt[16];
+            size_t idx = 0;
+            pkt[idx++] = TRK_CMD_STOP; /* 0x1A */
+            pkt[idx++] = trk->seq_id++;
+            pkt[idx++] = 0x02; /* scope: thread */
+            pkt[idx++] = (uint8_t)((trk->active_pid >> 24) & 0xff);
+            pkt[idx++] = (uint8_t)((trk->active_pid >> 16) & 0xff);
+            pkt[idx++] = (uint8_t)((trk->active_pid >> 8) & 0xff);
+            pkt[idx++] = (uint8_t)(trk->active_pid & 0xff);
+            pkt[idx++] = (uint8_t)((trk->active_tid >> 24) & 0xff);
+            pkt[idx++] = (uint8_t)((trk->active_tid >> 16) & 0xff);
+            pkt[idx++] = (uint8_t)((trk->active_tid >> 8) & 0xff);
+            pkt[idx++] = (uint8_t)(trk->active_tid & 0xff);
+            bb5_trk_send_packet(trk, pkt, idx);
+            gdb_send_str(cli, "S05");
+            continue;
+        }
+
+        const char *c = (const char *)cmd;
+
+        if (!strcmp(c, "?")) {
+            gdb_send_str(cli, "S05");
+        } else if (!strcmp(c, "!")) {
+            gdb_send_str(cli, "OK");
+        } else if (!strcmp(c, "qAttached")) {
+            gdb_send_str(cli, "1");
+        } else if (!strncmp(c, "qC", 2)) {
+            gdb_send_str(cli, "QC1");
+        } else if (!strncmp(c, "qSupported", 10)) {
+            gdb_send_str(cli, "PacketSize=7cf;QPassSignals+;qXfer:features:read+");
+        } else if (!strcmp(c, "qOffsets")) {
+            gdb_send_str(cli, "TextSeg=0;DataSeg=0");
+        } else if (!strcmp(c, "qSymbol::")) {
+            gdb_send_str(cli, "OK");
+        } else if (!strncmp(c, "qXfer:features:read:target.xml:", 30)) {
+            gdb_send_str(cli, "l<target><architecture>symbianelf</architecture></target>");
+        } else if (!strcmp(c, "QStartNoAckMode")) {
+            gdb_send_str(cli, "OK");
+        } else if (!strncmp(c, "QPassSignals", 12)) {
+            gdb_send_str(cli, "OK");
+        } else if (!strncmp(c, "Hg", 2) || !strncmp(c, "Hc", 2)) {
+            gdb_send_str(cli, "OK");
+        } else if (!strncmp(c, "m", 1)) {
+            uint32_t addr = 0, len = 0;
+            if (sscanf(c, "m%x,%x", &addr, &len) == 2 && len > 0) {
+                if (len > 2048) len = 2048;
+                uint8_t *buf = (uint8_t *)malloc(len);
+                int r = buf ? bb5_trk_read_memory(trk, addr, (uint16_t)len, buf) : -1;
+                if (r > 0) gdb_send_hex(cli, buf, (size_t)r);
+                else gdb_send_str(cli, "E20");
+                free(buf);
+            } else {
+                gdb_send_str(cli, "E20");
+            }
+        } else if (!strncmp(c, "M", 1)) {
+            uint32_t addr = 0, len = 0;
+            const char *colon = strchr(c, ':');
+            if (colon && sscanf(c, "M%x,%x:", &addr, &len) == 2 && len > 0) {
+                size_t hexlen = strlen(colon + 1);
+                if (hexlen >= len * 2) {
+                    uint8_t *buf = (uint8_t *)malloc(len);
+                    for (uint32_t i = 0; i < len; i++) {
+                        char h[3] = { colon[1 + i * 2], colon[2 + i * 2], 0 };
+                        buf[i] = (uint8_t)strtoul(h, NULL, 16);
+                    }
+                    int r = bb5_trk_write_memory(trk, addr, (uint16_t)len, buf);
+                    free(buf);
+                    gdb_send_str(cli, r == 0 ? "OK" : "E20");
+                } else gdb_send_str(cli, "E20");
+            } else {
+                gdb_send_str(cli, "E20");
+            }
+        } else if (!strcmp(c, "g")) {
+            if (trk_gdb_read_regs(trk, regs) == 0) {
+                gdb_send_hex(cli, regs, 16 * 4); /* GDB 'g' expects the 16 GPRs */
+            } else {
+                gdb_send_str(cli, "E01");
+            }
+        } else if (!strncmp(c, "p", 1)) {
+            uint32_t n = 0;
+            if (sscanf(c, "p%x", &n) == 1 && n < 16) {
+                gdb_send_hex(cli, &regs[n * 4], 4);
+            } else {
+                gdb_send_str(cli, "E01");
+            }
+        } else if (!strncmp(c, "c", 1) || !strncmp(c, "C", 1) || !strcmp(c, "vCont;c")) {
+            trk_gdb_resume(trk, cli, TRK_CMD_RESUME, 0);
+        } else if (!strcmp(c, "s")) {
+            /* step from the PC we last saw (register 15) */
+            uint32_t pc = ((uint32_t)regs[15 * 4 + 0]) |
+                          ((uint32_t)regs[15 * 4 + 1] << 8) |
+                          ((uint32_t)regs[15 * 4 + 2] << 16) |
+                          ((uint32_t)regs[15 * 4 + 3] << 24);
+            trk_gdb_resume(trk, cli, TRK_CMD_STEP, pc);
+        } else if (!strcmp(c, "vCont?")) {
+            gdb_send_str(cli, "vCont;c;C;s;S");
+        } else if (!strncmp(c, "Z0,", 3) || !strncmp(c, "Z1,", 3)) {
+            uint32_t addr = 0, len = 0;
+            if (sscanf(c, "Z%*u,%x,%x", &addr, &len) == 2) {
+                uint8_t pkt[32];
+                size_t idx = 0;
+                pkt[idx++] = TRK_CMD_SET_BREAK; /* 0x1B */
+                uint8_t token = trk->seq_id++;
+                pkt[idx++] = token;
+                pkt[idx++] = 0x82; /* break type */
+                pkt[idx++] = 0x00; /* options / ARM mode */
+                pkt[idx++] = (uint8_t)((addr >> 24) & 0xff);
+                pkt[idx++] = (uint8_t)((addr >> 16) & 0xff);
+                pkt[idx++] = (uint8_t)((addr >> 8) & 0xff);
+                pkt[idx++] = (uint8_t)(addr & 0xff);
+                pkt[idx++] = 0x00; pkt[idx++] = 0x00; pkt[idx++] = 0x00; pkt[idx++] = 0x01; /* length = 1 */
+                pkt[idx++] = 0x00; pkt[idx++] = 0x00; pkt[idx++] = 0x00; pkt[idx++] = 0x00; /* count = 0 */
+                pkt[idx++] = (uint8_t)((trk->active_pid >> 24) & 0xff);
+                pkt[idx++] = (uint8_t)((trk->active_pid >> 16) & 0xff);
+                pkt[idx++] = (uint8_t)((trk->active_pid >> 8) & 0xff);
+                pkt[idx++] = (uint8_t)(trk->active_pid & 0xff);
+                pkt[idx++] = 0xff; pkt[idx++] = 0xff; pkt[idx++] = 0xff; pkt[idx++] = 0xff;
+                if (bb5_trk_send_packet(trk, pkt, idx) < 0) {
+                    gdb_send_str(cli, "E01");
+                } else {
+                    uint8_t resp[TRK_MAX_PAYLOAD];
+                    int rlen = trk_recv_response(trk, token, resp, sizeof(resp), 3000);
+                    if (rlen >= 3 && resp[0] == TRK_CMD_REPLY_ACK && resp[2] == TRK_ERR_NONE) {
+                        gdb_send_str(cli, "OK");
+                    } else {
+                        fprintf(stderr, "[!] SetBreak failed: len=%d err=0x%02X\n",
+                                rlen, rlen >= 3 ? resp[2] : 0xFF);
+                        gdb_send_str(cli, "E01");
+                    }
+                }
+            } else {
+                gdb_send_str(cli, "E01");
+            }
+        } else if (!strncmp(c, "z0,", 3) || !strncmp(c, "z1,", 3)) {
+            gdb_send_str(cli, "OK");
+        } else if (!strcmp(c, "D") || !strcmp(c, "k") || !strncmp(c, "vKill", 5)) {
+            gdb_send_str(cli, "OK");
+            if (!strcmp(c, "k") || !strncmp(c, "vKill", 5)) {
+                uint8_t pkt[16];
+                size_t idx = 0;
+                pkt[idx++] = TRK_CMD_TERMINATE_PROCESS; /* 0x41 */
+                pkt[idx++] = trk->seq_id++;
+                pkt[idx++] = 0x00;
+                pkt[idx++] = 0x00; /* sub-command: delete process */
+                pkt[idx++] = (uint8_t)((trk->active_pid >> 24) & 0xff);
+                pkt[idx++] = (uint8_t)((trk->active_pid >> 16) & 0xff);
+                pkt[idx++] = (uint8_t)((trk->active_pid >> 8) & 0xff);
+                pkt[idx++] = (uint8_t)(trk->active_pid & 0xff);
+                bb5_trk_send_packet(trk, pkt, idx);
+            }
+            break;
+        } else {
+            /* Unknown packet: return an empty reply so GDB can continue. */
+            gdb_send(cli, (const uint8_t *)"", 0);
+        }
+    }
+
+    fprintf(stderr, "[*] GDB disconnected.\n");
+    close(cli);
+    close(srv);
     return 0;
 }

@@ -240,6 +240,7 @@ def build_e32_image(code_bytes: bytes,
                     capabilities: int = 0x00002000, # NetworkServices (User capability)
                     entry_point_offset: int = 0,
                     heap_min: int = 0x1000,     # 4 KB
+                    export_point_offset: int = 0,
                     heap_max: int = 0x1000000,  # 16 MB
                     stack_size: int = 0x8000,   # 32 KB
                     is_dll: bool = False) -> bytes:
@@ -280,7 +281,7 @@ def build_e32_image(code_bytes: bytes,
             code_bytes += pad
             code_size = len(code_bytes)
         # Symbian export table: [header (num exports), ordinal_1_address]
-        export_table = struct.pack("<II", export_dir_count, entry_point_offset)
+        export_table = struct.pack("<II", export_dir_count, export_point_offset or entry_point_offset)
         export_dir_offset = code_offset + len(code_bytes) + 4
         code_bytes = code_bytes + export_table
         code_size = len(code_bytes)
@@ -391,7 +392,7 @@ def build_e32_image(code_bytes: bytes,
         stack_size,
         0,                      # iBssSize
         entry_point_offset,
-        0x8000 if not is_dll else 0, # iCodeBase
+        0x8000, # iCodeBase (both EXE and LDD link at 0x8000)
         0x400000 if not is_dll else 0, # iDataBase
         dll_ref_count,          # iDllRefTableCount
         export_dir_offset,      # iExportDirOffset
@@ -469,7 +470,7 @@ def main():
 
         if first_load_vaddr is not None:
             entry_point = e_entry - first_load_vaddr
-            code_data = extracted_code
+            code_data = extracted_code[first_load_vaddr:]  # drop the 0x8000 link-base gap
 
         # Check for dynamic relocations (imports)
         e_shoff = struct.unpack_from("<I", input_data, 32)[0]
@@ -527,6 +528,17 @@ def main():
                 if candidate_entry:
                     entry_point = candidate_entry[1]
                     print(f"[*] Found entry point '{candidate_entry[0]}' at offset 0x{entry_point:X}")
+
+            export_point = 0
+            if args.ldd:
+                num_syms = len(dynsym_data) // 16
+                for sidx in range(num_syms):
+                    st_name, st_value = struct.unpack_from("<II", dynsym_data, sidx * 16)[:2]
+                    sname = dynstr_data[st_name : dynstr_data.find(b"\x00", st_name)].decode("ascii", errors="ignore")
+                    if sname == "_Z19CreateLogicalDevicev" or sname == "CreateLogicalDevice":
+                        export_point = st_value - (first_load_vaddr or 0)
+                        print(f"[*] Found LDD export '{sname}' at offset 0x{export_point:X}")
+                        break
 
             num_rels = len(rel_plt_data) // 8
             # dll_name -> list of (iat_slot, ordinal, sym_name)
@@ -610,6 +622,7 @@ def main():
         uid3=args.uid3,
         secure_id=args.uid3,
         entry_point_offset=entry_point,
+        export_point_offset=export_point,
         capabilities=args.caps,
         is_dll=args.ldd
     )
