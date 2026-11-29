@@ -26,6 +26,9 @@ sudo make install
 ./build/bb5-tools logs 0x10005903
 ```
 
+Build as your normal user; `sudo make install` only installs existing build
+outputs and does not rebuild them as root.
+
 Install `bb5-tools`, `elf2e32`, `sisxgen`, the CMake Symbian toolchain, runtime
 files, and documentation under `/usr/local` with `sudo make install`. `PREFIX`
 changes the install prefix; `DESTDIR` stages files for packaging without

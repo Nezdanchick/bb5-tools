@@ -49,7 +49,7 @@ target_link_libraries(sisxgen PRIVATE ZLIB::ZLIB OpenSSL::Crypto PNG::PNG JPEG::
 
 # 4. Unified on-device helper (AppArc UID launcher + TCB package uninstaller)
 set(HELPER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/device/helper")
-set(HELPER_BLD "${HELPER_SRC}/build")
+set(HELPER_BLD "${CMAKE_CURRENT_BINARY_DIR}/device/helper")
 set(HELPER_SISX "${HELPER_BLD}/bb5helper.sisx")
 
 add_custom_command(
