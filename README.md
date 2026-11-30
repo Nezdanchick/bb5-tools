@@ -1,10 +1,11 @@
 # bb5-tools
 
 Host utilities and native CMake Symbian E32/SISX build toolchain for Nokia BB5 devices:
-USB transport, AT commands, OBEX, App TRK/MetroTRK, crash-log access and
-guarded flash operations. Device models are detected or selected at runtime.
-The Symbian toolchain (`elf2e32`, `sisxgen`, `Symbian.cmake`) is also consumed
-by `bb5-loader` and third-party Symbian C/C++ ports.
+USB transport, AT commands, OBEX, App TRK/MetroTRK, file transfer, and
+Symbian application debugging. Device models are detected or selected at runtime.
+NAND access and firmware flashing are deliberately not included.
+The Symbian toolchain (`elf2e32`, `sisxgen`, `Symbian.cmake`) can be used by
+independent Symbian C/C++ projects.
 
 The platform table includes known BB5 variants, but the current hardware
 validation device is an E72. Entries for other families are not a claim that
@@ -19,20 +20,29 @@ pthreads, `libusb-1.0`, `zlib`, `openssl` (`libcrypto`), `libpng`, and `libjpeg`
 make
 sudo make install
 ./build/bb5-tools info
-./build/bb5-tools obex --push /path/to/zImage E:/linux/zImage
+./build/bb5-tools ls
+./build/bb5-tools mkdir E:/files
+./build/bb5-tools upload /path/to/file E:/files/file.bin
+./build/bb5-tools download E:/files/file.bin ./file.bin
+./build/bb5-tools rm E:/files/file.bin
 ./build/bb5-tools install /path/to/package.sisx --drive C
 ./build/bb5-tools uninstall /path/to/package.sisx --drive C
 ./build/bb5-tools reinstall /path/to/package.sisx --drive C
-./build/bb5-tools logs 0x10005903
+./build/bb5-tools debug 0x10005903
+./build/bb5-tools --help
+man bb5
 ```
+
+The `ls`, `mkdir`, `rm`, `upload`, and `download` commands use OBEX and may
+interrupt an active App TRK connection.
 
 Build as your normal user; `sudo make install` only installs existing build
 outputs and does not rebuild them as root.
 
-Install `bb5-tools`, `elf2e32`, `sisxgen`, the CMake Symbian toolchain, runtime
-files, and documentation under `/usr/local` with `sudo make install`. `PREFIX`
-changes the install prefix; `DESTDIR` stages files for packaging without
-writing to the live filesystem:
+Install the `bb5` command (built locally as `bb5-tools`), `elf2e32`, `sisxgen`,
+the CMake Symbian toolchain, runtime files, and documentation under `/usr/local`
+with `sudo make install`. `PREFIX` changes the install prefix; `DESTDIR` stages
+files for packaging without writing to the live filesystem:
 
 ```sh
 make install PREFIX="$HOME/.local"
@@ -59,10 +69,9 @@ self-signed RSA-1024 development certificate under `~/.local/share/bb5-tools/cer
 reinstalling packages on the phone.
 
 File paths are supplied explicitly; `bb5-tools` does not search sibling
-projects for kernels, packages or device-tree files. `deploy-linux` accepts
-the same explicit payload paths.
+projects for packages or other files.
 
-`logs <app-UID>`, `uninstall <package.sisx|UID>`, and `reinstall <package.sisx>` share a
+`debug <app-UID>`, `uninstall <package.sisx|UID>`, and `reinstall <package.sisx>` share a
 single unified on-device helper package (`bb5helper.sisx`: `C:\sys\bin\bb5helper.exe` +
 TCB/AllFiles stage-2 `C:\sys\bin\bb5helper_tcb.exe`). Common built-in applications
 (Clock, Phone, Contacts, Calendar, Browser, etc.) are resolved immediately via host-side

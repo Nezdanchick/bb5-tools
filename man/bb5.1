@@ -1,0 +1,109 @@
+.TH BB5 1 "2026-03-26" "bb5-tools" "User Commands"
+.SH NAME
+bb5 \- Nokia BB5 diagnostics and file transfer
+.SH SYNOPSIS
+.B bb5
+.RI [ --device " MODEL|RM|auto" ]
+.I COMMAND
+.RI [ arguments ]
+.br
+.B bb5 --help
+.SH DESCRIPTION
+.B bb5
+provides USB, AT, OBEX, and App TRK/MetroTRK operations for supported Nokia
+BB5 phones. Use
+.B --help
+for a short command overview.
+.PP
+NAND access and firmware flashing are not included. The utility has no
+partition-write or dead-mode flashing command.
+.SH GLOBAL OPTIONS
+.TP
+.BI "--device " MODEL|RM|auto
+Select a supported phone model or RM code. The default,
+.BR auto ,
+selects a connected device with a known normal-mode USB product ID.
+.SH COMMANDS
+.TP
+.B info
+Show phone, firmware, and USB information.
+.TP
+.BI "at " COMMAND
+Send the supplied AT command. The command is passed to the phone as-is; use
+only commands whose effects you understand.
+.TP
+.BI "ls " [PATH]
+List a phone directory. The default path is E:.
+.TP
+.BI "download " REMOTE LOCAL
+Download a phone file to the host.
+.TP
+.BI "upload " LOCAL REMOTE
+Upload a host file to the phone.
+.TP
+.BI "mkdir " PATH
+Create a phone directory.
+.TP
+.BI "rm " PATH
+Delete a phone file. Check the path carefully before using this command.
+.TP
+.BI "cat " REMOTE
+Print a phone file to standard output over App TRK.
+.TP
+.BI "pull " REMOTE LOCAL
+Download a phone file over App TRK.
+.TP
+.BI "push " LOCAL REMOTE
+Upload a file over App TRK.
+.TP
+.BI "peek " ADDRESS " [" LENGTH ]
+Read phone memory over App TRK. The default length is 64 bytes.
+.TP
+.BI "install " PACKAGE.sisx " [" "--drive C|E" ]
+Install a SIS/SISX package through App TRK. The default target is drive E:.
+.TP
+.BI "uninstall " PACKAGE.sisx|UID " [" "--drive C|E" ] " [" --dry-run ]
+Uninstall a package through App TRK. Use
+.B --dry-run
+to inspect the operation without uninstalling.
+.TP
+.BI "reinstall " PACKAGE.sisx " [" "--drive C|E" ]
+Uninstall and then install the package through App TRK.
+.TP
+.BI "debug " [ UID|PATH ] " [" "--gdb-port PORT" ] " [" "--args ARGS ]
+Optionally launch an application by UID or phone-side executable path, then
+stream App TRK logs. With
+.BR --gdb-port ,
+expose a GDB remote connection on the specified host TCP port. With no target,
+only listen for logs.
+.TP
+.B reboot
+Request a phone restart using AT.
+.SH SAFETY
+.PP
+The
+.BR ls ,
+.BR mkdir ,
+.BR rm ,
+.BR upload ,
+and
+.B download
+commands use OBEX and may interrupt an active App TRK/MetroTRK connection.
+.PP
+OBEX upload, file deletion, SIS installation or removal, arbitrary AT commands,
+and reboot change phone state. Verify paths and package targets before
+executing them. Do not target Symbian system directories or existing system
+files.
+.SH EXAMPLES
+.EX
+bb5 --help
+bb5 --device RM-530 info
+bb5 debug 0x10005903
+bb5 debug --gdb-port 3333 0x10005903
+bb5 ls
+bb5 upload file.bin E:/file.bin
+.EE
+.SH DOCUMENTATION
+See the installed bb5-tools README and
+.I docs/trk.md
+for project and App TRK details.

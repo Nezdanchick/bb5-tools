@@ -5,8 +5,8 @@ interface. The packet framing and startup ordering are based on Nokia MetroTRK
 protocol standards. No proprietary SDK binaries participate in this build.
 
 > [!CAUTION]
-> **Do NOT run `bb5-tools obex` (or any USB OBEX commands) while App TRK / MetroTRK is running.**
-> OBEX resets the Nokia USB composite interface and drops the active TRK debug session.
+> **OBEX commands (`ls`, `mkdir`, `rm`, `upload`, `download`) may interrupt an active App TRK / MetroTRK connection.**
+> Run them only when TRK is not in use.
 > Use TRK file-transfer commands (`bb5-tools push`, `bb5-tools pull`, `bb5-tools cat`) instead.
 
 ## Commands
@@ -15,13 +15,11 @@ Run from this project directory:
 
 ```sh
 ./build/bb5-tools debug                                        # verify TRK connection and listen for logs
-./build/bb5-tools logs                                         # alias for debug
-./build/bb5-tools logs 0x10005903                              # resolve and launch installed app by UID
-./build/bb5-tools logs E:\\sys\\bin\\app.exe                   # launch an explicit executable, then listen
-./build/bb5-tools logs --port /dev/ttyACM1                     # select a serial node
+./build/bb5-tools debug 0x10005903                             # resolve and launch installed app by UID
+./build/bb5-tools debug E:\\sys\\bin\\app.exe                  # launch an explicit executable, then listen
 ./build/bb5-tools install app.sisx [--drive C|E]               # silent install via TRK
 ./build/bb5-tools uninstall app.sisx [--drive C|E] [--dry-run] # uninstall package using its SISX manifest + registry
-./build/bb5-tools uninstall 0xE72F2C8F [--dry-run]             # uninstall by scanning sisregistry\<uid>\*.reg
+./build/bb5-tools uninstall 0xE1234567 [--dry-run]             # uninstall by scanning sisregistry\<uid>\*.reg
 ./build/bb5-tools reinstall app.sisx [--drive C|E]             # clean uninstall + install via TRK
 ```
 

@@ -14,17 +14,13 @@ find_package(JPEG REQUIRED)
 
 set(BB5_DATADIR_DEFAULT "${CMAKE_INSTALL_PREFIX}/share/bb5-tools")
 
-# 1. Host diagnostic / TRK / OBEX / flasher utility
+# 1. Host diagnostic / TRK / OBEX utility
 add_executable(bb5-tools
     src/bb5_at.c
     src/bb5_obex.c
     src/bb5_trk.c
     src/bb5_usb.c
-    src/cmt_monitor.c
     src/main.c
-    src/nand_engine.c
-    src/phonet_pipe.c
-    src/ramoops_logger.c
 )
 target_include_directories(bb5-tools PRIVATE include)
 target_compile_options(bb5-tools PRIVATE -Wall -Wextra -O2)
@@ -80,8 +76,12 @@ add_custom_target(helper ALL DEPENDS "${HELPER_SISX}")
 # Installation rules (sudo make install -C bb5-tools)
 include(GNUInstallDirs)
 
-install(TARGETS bb5-tools elf2e32 sisxgen
+install(TARGETS elf2e32 sisxgen
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+install(PROGRAMS "$<TARGET_FILE:bb5-tools>"
+    DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    RENAME bb5
 )
 install(FILES
     cmake/Symbian.cmake
@@ -106,4 +106,7 @@ install(FILES
     docs/trk.md
     docs/e32.md
     DESTINATION "${CMAKE_INSTALL_DOCDIR}"
+)
+install(FILES man/bb5.1
+    DESTINATION "${CMAKE_INSTALL_MANDIR}/man1"
 )

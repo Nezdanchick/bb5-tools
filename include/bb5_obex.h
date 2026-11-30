@@ -22,8 +22,4 @@ int bb5_obex_get_file(bb5_context_t *ctx, const char *remote_path, const char *l
 int bb5_obex_rm(bb5_context_t *ctx, const char *remote_path);
 int bb5_obex_ls(bb5_context_t *ctx, const char *remote_path);
 int bb5_obex_install_sis(bb5_context_t *ctx, const char *sis_path);
-int bb5_obex_deploy_linux(bb5_context_t *ctx, const char *zimage, const char *dtb, const char *initrd, const char *cmdline);
-int bb5_obex_set_kexec_flag(bb5_context_t *ctx, bool enable);
-int bb5_obex_disarm(bb5_context_t *ctx);
-
 #endif /* BB5_OBEX_H */

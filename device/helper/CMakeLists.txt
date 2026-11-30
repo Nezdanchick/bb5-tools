@@ -21,7 +21,7 @@ symbian_package(bb5helper
     UID          0xE0000BB9
     NAME         "bb5-tools Helper"
     VENDOR       "bb5-tools"
-    VERSION      "1.0.0"
+    VERSION      "1.0.2"
     DRIVE        "C:"
     PLATFORM_UID "0x101F7961"
     NO_APP_REG

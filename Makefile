@@ -1,4 +1,4 @@
-# bb5-tools — Universal Nokia BB5 Diagnostic, Safe Flasher & Symbian Build Tools
+# bb5-tools — Nokia BB5 diagnostics and Symbian build tools
 # SPDX-License-Identifier: GPL-2.0-only
 
 PREFIX  ?= /usr/local

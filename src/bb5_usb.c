@@ -11,7 +11,7 @@
 #include "bb5_common.h"
 #include "bb5_platform.h"
 
-int bb5_usb_connect(bb5_context_t *ctx, bool force_dead_mode)
+int bb5_usb_connect(bb5_context_t *ctx)
 {
     int r = libusb_init(&ctx->ctx);
     if (r < 0) {
@@ -19,7 +19,6 @@ int bb5_usb_connect(bb5_context_t *ctx, bool force_dead_mode)
         return -1;
     }
 
-    ctx->dead_mode = force_dead_mode;
     ctx->handle = NULL;
     ctx->device = NULL;
 
@@ -42,7 +41,11 @@ int bb5_usb_connect(bb5_context_t *ctx, bool force_dead_mode)
         if (target_desc) {
             printf("[*] Target device explicitly set to: %s (%s)\n", target_desc->name, target_desc->rm_code);
         } else {
-            printf("[*] Custom target device query: '%s'\n", ctx->manual_device);
+            fprintf(stderr, "[!] Unsupported device selector: '%s'\n", ctx->manual_device);
+            libusb_free_device_list(devs, 1);
+            libusb_exit(ctx->ctx);
+            ctx->ctx = NULL;
+            return -1;
         }
     }
 
@@ -51,27 +54,13 @@ int bb5_usb_connect(bb5_context_t *ctx, bool force_dead_mode)
         int res = libusb_get_device_descriptor(devs[i], &desc);
         if (res < 0) continue;
 
-        if (desc.idVendor == NOKIA_VENDOR_ID) {
-            /* If dead_mode requested, prioritize PID 0x0105 */
-            if (force_dead_mode && (desc.idProduct == DEFAULT_PID_FLASH_DEAD || (target_desc && desc.idProduct == target_desc->pid_flash))) {
-                found_dev = devs[i];
-                found_desc = desc;
-                break;
-            }
+        if (desc.idVendor != NOKIA_VENDOR_ID) continue;
 
-            /* If target descriptor PID is specified, prioritize matching PID */
-            if (!force_dead_mode && target_desc && (desc.idProduct == target_desc->pid_normal || desc.idProduct == target_desc->pid_flash)) {
-                found_dev = devs[i];
-                found_desc = desc;
-                break;
-            }
-
-            /* Otherwise take first Nokia device found */
-            if (!found_dev) {
-                found_dev = devs[i];
-                found_desc = desc;
-                if (!target_desc && !force_dead_mode) break;
-            }
+        if ((target_desc && desc.idProduct == target_desc->pid_normal) ||
+            (!target_desc && bb5_find_device_by_pid(desc.idProduct))) {
+            found_dev = devs[i];
+            found_desc = desc;
+            break;
         }
     }
 
@@ -98,8 +87,6 @@ int bb5_usb_connect(bb5_context_t *ctx, bool force_dead_mode)
 
     ctx->vid = found_desc.idVendor;
     ctx->pid = found_desc.idProduct;
-    ctx->dead_mode = (ctx->pid == DEFAULT_PID_FLASH_DEAD);
-
     /* Read product descriptor string */
     char prod_str[128] = {0};
     if (found_desc.iProduct > 0) {
@@ -135,7 +122,7 @@ int bb5_usb_connect(bb5_context_t *ctx, bool force_dead_mode)
         } else {
             printf("    Model        : Generic BB5 Device (PID 0x%04X)\n", ctx->pid);
         }
-        printf("    Mode         : %s\n\n", ctx->dead_mode ? "FLASH / DEAD" : "NORMAL / PC SUITE");
+        printf("    Mode         : NORMAL / PC SUITE\n\n");
     }
 
     return 0;

@@ -15,6 +15,10 @@ _LIT16(KStage2C,     "C:\\sys\\bin\\bb5helper_tcb.exe");
 _LIT16(KStage2Bare,  "bb5helper_tcb.exe");
 _LIT16(KOutLogPath,  "C:\\data\\bb5h_log.txt");
 _LIT16(KEmptyArgs,   "");
+_LIT16(KAppPatternC, "C:\\sys\\bin\\*.exe");
+_LIT16(KAppPatternE, "E:\\sys\\bin\\*.exe");
+_LIT16(KAppPrefixC,  "C:\\sys\\bin\\");
+_LIT16(KAppPrefixE,  "E:\\sys\\bin\\");
 
 _LIT16(KClockApp,       "Z:\\sys\\bin\\clockapp.exe");
 _LIT16(KPhoneApp,       "Z:\\sys\\bin\\phone.exe");
@@ -33,11 +37,6 @@ _LIT16(KCalcApp,        "Z:\\sys\\bin\\calc.exe");
 _LIT16(KRecorderApp,    "Z:\\sys\\bin\\recorder.exe");
 _LIT16(KMPlayerApp,     "Z:\\sys\\bin\\mplayer.exe");
 _LIT16(KVideoPlayerApp, "Z:\\sys\\bin\\videoplayer.exe");
-_LIT16(KBB5LoaderApp,   "C:\\sys\\bin\\bb5loader.exe");
-_LIT16(KBB5LoaderAppE,  "E:\\sys\\bin\\bb5loader.exe");
-_LIT16(KBB5BootAppE,    "E:\\sys\\bin\\bb5boot.exe");
-_LIT16(KBB5BootAppC,    "C:\\sys\\bin\\bb5boot.exe");
-
 struct AppEntry {
     TUint32 uid;
     const TDesC16* path;
@@ -45,9 +44,6 @@ struct AppEntry {
 };
 
 static const AppEntry kKnownApps[] = {
-    { 0xE72F2CA0, &KBB5LoaderAppE,  "bb5loader" },
-    { 0xE72F2CA2, &KBB5BootAppE,    "bb5boot" },
-    { 0xE72F2C8F, &KBB5LoaderApp,   "bb5loader" },
     { 0x10005903, &KClockApp,        "Clock" },
     { 0x100058B3, &KPhoneApp,        "Phone" },
     { 0x10005902, &KCalendarApp,     "Calendar" },
@@ -85,6 +81,75 @@ static TUint32 ParseHex(const TText16* str, TInt len) {
         else if (c >= 'A' && c <= 'F') val = (val << 4) | (c - 'A' + 10);
     }
     return val;
+}
+
+static TUint32 ReadLe32(const TUint8* p) {
+    return (TUint32)p[0] | ((TUint32)p[1] << 8) |
+           ((TUint32)p[2] << 16) | ((TUint32)p[3] << 24);
+}
+
+static bool E32ImageHasUid3(RFs& fs, const TDesC16& path, TUint32 targetUid) {
+    RFile file;
+    if (file.Open(fs, path, EFileRead | EFileShareAny) != KErrNone) return false;
+
+    TUint8 headerBytes[12];
+    TPtr8 header(headerBytes, 0, sizeof(headerBytes));
+    TInt err = file.Read(header);
+    file.Close();
+    return err == KErrNone && header.Length() == (TInt)sizeof(headerBytes) &&
+           ReadLe32(headerBytes + 8) == targetUid;
+}
+
+static TInt FindExeByUid(TUint32 targetUid, TBuf16<256>& targetExe) {
+    struct AppBinLocation {
+        const TDesC16* pattern;
+        const TDesC16* prefix;
+        const char* label;
+    };
+    const AppBinLocation locations[] = {
+        { &KAppPatternC, &KAppPrefixC, "C:\\sys\\bin" },
+        { &KAppPatternE, &KAppPrefixE, "E:\\sys\\bin" },
+    };
+
+    RFs fs;
+    TInt err = fs.Connect();
+    if (err != KErrNone) return err;
+
+    for (TUint i = 0; i < sizeof(locations) / sizeof(locations[0]); i++) {
+        RDir dir;
+        TInt openErr = dir.Open(fs, *locations[i].pattern, 0x3F);
+        RDebug::Printf("[BB5HELPER] Scan %s err=%d", locations[i].label, openErr);
+        if (openErr != KErrNone) continue;
+
+        TEntry entry;
+        TInt entries = 0;
+        while (dir.Read(entry) == KErrNone) {
+            TInt prefixLen = locations[i].prefix->Length();
+            TInt nameLen = entry.iName.Length();
+            if (prefixLen + nameLen > targetExe.MaxLength()) continue;
+
+            TText16* out = targetExe.Ptr();
+            for (TInt j = 0; j < prefixLen; j++) out[j] = locations[i].prefix->Ptr()[j];
+            for (TInt j = 0; j < nameLen; j++) out[prefixLen + j] = entry.iName.Ptr()[j];
+            targetExe.SetLength(prefixLen + nameLen);
+            entries++;
+
+            if (entry.iType.iUid[2] != targetUid &&
+                !E32ImageHasUid3(fs, targetExe, targetUid)) continue;
+
+            RDebug::Printf("[BB5HELPER] UID 0x%08X matched in %s",
+                           targetUid, locations[i].label);
+            dir.Close();
+            fs.Close();
+            return KErrNone;
+        }
+        RDebug::Printf("[BB5HELPER] Scanned %d executables in %s",
+                       entries, locations[i].label);
+        dir.Close();
+    }
+
+    fs.Close();
+    return KErrNotFound;
 }
 
 static void DumpTcbOutput() {
@@ -159,6 +224,7 @@ static TInt LaunchByUid(const TText16* ptr, TInt len) {
 
     const TDesC16* targetExe = nullptr;
     const char* appName = "Unknown";
+    TBuf16<256> discoveredExe;
     for (TUint i = 0; i < sizeof(kKnownApps) / sizeof(kKnownApps[0]); i++) {
         if (kKnownApps[i].uid == targetUid) {
             targetExe = kKnownApps[i].path;
@@ -167,27 +233,19 @@ static TInt LaunchByUid(const TText16* ptr, TInt len) {
         }
     }
     if (!targetExe) {
-        RDebug::Printf("[BB5HELPER] UID 0x%08X not found in known list", targetUid);
-        return KErrNotFound;
+        TInt err = FindExeByUid(targetUid, discoveredExe);
+        if (err != KErrNone) {
+            RDebug::Printf("[BB5HELPER] No executable for UID 0x%08X in C:\\sys\\bin or E:\\sys\\bin (err=%d)",
+                           targetUid, err);
+            return err;
+        }
+        targetExe = &discoveredExe;
+        appName = "UID-matched executable";
     }
 
     RDebug::Printf("[BB5HELPER] Launching %s...", appName);
     RProcess proc;
     TInt err = proc.Create(*targetExe, KEmptyArgs);
-    if (err != KErrNone && (targetUid == 0xE72F2C8F || targetUid == 0xE72F2CA0)) {
-        err = proc.Create(KBB5LoaderAppE, KEmptyArgs);
-        if (err != KErrNone) err = proc.Create(KBB5LoaderApp, KEmptyArgs);
-        if (err != KErrNone) {
-            _LIT16(KBB5LoaderBare, "bb5loader.exe");
-            err = proc.Create(KBB5LoaderBare, KEmptyArgs);
-        }
-    } else if (err != KErrNone && targetUid == 0xE72F2CA2) {
-        err = proc.Create(KBB5BootAppC, KEmptyArgs);
-        if (err != KErrNone) {
-            _LIT16(KBB5BootBare, "bb5boot.exe");
-            err = proc.Create(KBB5BootBare, KEmptyArgs);
-        }
-    }
     if (err == KErrNone) {
         proc.Resume();
         proc.Close();

@@ -531,66 +531,6 @@ int bb5_obex_install_sis(bb5_context_t *ctx, const char *sis_path)
     return 0;
 }
 
-int bb5_obex_deploy_linux(bb5_context_t *ctx, const char *zimage, const char *dtb, const char *initrd, const char *cmdline)
-{
-    if (bb5_obex_connect(ctx) < 0) return -1;
-
-    printf("\n[*] Deploying complete Linux Kernel & RootFS onto E:\\linux\\...\n");
-
-    /* Switch to E: */
-    if (bb5_obex_setpath(ctx, "E:", false) < 0) {
-        fprintf(stderr, "[!] Cannot select drive E: (MicroSD not inserted?)\n");
-        bb5_obex_disconnect(ctx);
-        return -1;
-    }
-
-    /* Create/Enter E:\linux\ */
-    if (bb5_obex_setpath(ctx, "linux", true) < 0) {
-        fprintf(stderr, "[!] Cannot create/enter E:\\linux\\\n");
-        bb5_obex_disconnect(ctx);
-        return -1;
-    }
-
-    int ret = 0;
-    if (zimage)  ret |= bb5_obex_put_file(ctx, zimage, "zImage");
-    if (dtb)     ret |= bb5_obex_put_file(ctx, dtb, "device-tree.dtb");
-    if (initrd)  ret |= bb5_obex_put_file(ctx, initrd, "initramfs.cpio.gz");
-    if (cmdline) ret |= bb5_obex_put_file(ctx, cmdline, "cmdline.txt");
-
-    bb5_obex_disconnect(ctx);
-
-    if (ret == 0) {
-        printf("\n[+] SUCCESS: All Linux boot files deployed directly to E:\\linux\\!\n\n");
-    }
-    return ret;
-}
-
-int bb5_obex_set_kexec_flag(bb5_context_t *ctx, bool enable)
-{
-    if (bb5_obex_connect(ctx) < 0) return -1;
-
-    if (bb5_obex_setpath(ctx, "E:", false) < 0 ||
-        bb5_obex_setpath(ctx, "linux", true) < 0) {
-        bb5_obex_disconnect(ctx);
-        return -1;
-    }
-
-    if (enable) {
-        /* Write a small flag file */
-        char tmp_path[] = "/tmp/boot_linux.flag.tmp";
-        FILE *f = fopen(tmp_path, "w");
-        if (f) {
-            fprintf(f, "kexec=1\nauto_boot=1\n");
-            fclose(f);
-            bb5_obex_put_file(ctx, tmp_path, "boot_linux.flag");
-            unlink(tmp_path);
-        }
-    }
-
-    bb5_obex_disconnect(ctx);
-    return 0;
-}
-
 int bb5_obex_rm(bb5_context_t *ctx, const char *remote_path)
 {
     if (bb5_obex_connect(ctx) < 0) return -1;
@@ -764,49 +704,6 @@ int bb5_obex_get_file(bb5_context_t *ctx, const char *remote_path, const char *l
         fprintf(stderr, "[!] File %s not found on device\n", remote_path);
         return -1;
     }
-}
-
-int bb5_obex_disarm(bb5_context_t *ctx)
-{
-    printf("\n[*] Disarming the Linux boot flag and resetting bootloop guards...\n");
-
-    if (bb5_obex_connect(ctx) < 0) return -1;
-
-    if (bb5_obex_setpath(ctx, "E:", false) == 0 &&
-        bb5_obex_setpath(ctx, "linux", true) == 0) {
-        
-        /* 1. Reset boot_state.ini */
-        char tmp_path[] = "/tmp/boot_state.ini.tmp";
-        FILE *f = fopen(tmp_path, "w");
-        if (f) {
-            fprintf(f, "attempts=0\nstatus=disarmed_by_host\n");
-            fclose(f);
-            bb5_obex_put_file(ctx, tmp_path, "boot_state.ini");
-            unlink(tmp_path);
-        }
-
-        /* 2. Overwrite boot_linux.flag with disarmed state */
-        f = fopen(tmp_path, "w");
-        if (f) {
-            fprintf(f, "kexec=0\nauto_boot=0\ndisarmed=1\n");
-            fclose(f);
-            bb5_obex_put_file(ctx, tmp_path, "boot_linux.flag");
-            unlink(tmp_path);
-        }
-    }
-
-    bb5_obex_disconnect(ctx);
-
-    /* 3. Delete boot_linux.flag via OBEX delete */
-    bb5_obex_rm(ctx, "E:/linux/boot_linux.flag");
-
-    printf("\n============================================================\n");
-    printf("[+] Bootloop Guard: Linux bootloader DISARMED!\n");
-    printf("    -> State Reset:     E:\\linux\\boot_state.ini (attempts=0)\n");
-    printf("    -> Boot Flag:       E:\\linux\\boot_linux.flag (deleted)\n");
-    printf("    -> Next boot:       The Symbian OS startup path remains selected\n");
-    printf("============================================================\n\n");
-    return 0;
 }
 
 void bb5_obex_disconnect(bb5_context_t *ctx)
