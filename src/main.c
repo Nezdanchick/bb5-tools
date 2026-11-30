@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "bb5_common.h"
@@ -29,10 +30,10 @@ static void print_usage(const char *prog)
            "  mkdir <path>                      Create a phone directory via OBEX\n"
            "  rm <path>                         Delete a phone file via OBEX\n"
            "  upload <local> <remote>           Upload a file via OBEX\n"
-           "  download <remote> <local>         Download a file via OBEX\n"
+           "  download <remote> [local_path]    Download via OBEX (default: current directory)\n"
            "\nApp TRK file and memory operations:\n"
            "  cat <phone_path>                  Print a phone file\n"
-           "  pull <phone_path> <local_path>    Download a file\n"
+           "  pull <phone_path> [local_path]    Download (default: current directory)\n"
            "  push <local_path> <phone_path>    Upload a file\n"
            "  peek <address> [length]           Read phone memory (default: 64 bytes)\n"
            "\nApp TRK package operations:\n"
@@ -48,6 +49,52 @@ static void print_usage(const char *prog)
            "\n"
            "OBEX commands may interrupt an active App TRK connection.\n",
            prog);
+}
+
+static const char *remote_file_name(const char *path)
+{
+    const char *name = path;
+    for (const char *p = path; *p; ++p) {
+        if (*p == '/' || *p == '\\') name = p + 1;
+    }
+    return name;
+}
+
+static char *resolve_local_download_path(const char *remote_path, const char *local_path)
+{
+    const char *name = remote_file_name(remote_path);
+    if (!*name) {
+        fprintf(stderr, "[!] Remote path has no file name: %s\n", remote_path);
+        return NULL;
+    }
+
+    const char *requested = (local_path && *local_path) ? local_path : ".";
+    size_t dir_len = strlen(requested);
+    struct stat st;
+    bool is_directory = (stat(requested, &st) == 0 && S_ISDIR(st.st_mode)) ||
+                        requested[dir_len - 1] == '/';
+    if (!is_directory) {
+        char *result = malloc(dir_len + 1);
+        if (!result) {
+            fprintf(stderr, "[!] Cannot allocate local path\n");
+            return NULL;
+        }
+        memcpy(result, requested, dir_len + 1);
+        return result;
+    }
+
+    size_t name_len = strlen(name);
+    bool needs_separator = requested[dir_len - 1] != '/';
+    char *result = malloc(dir_len + (needs_separator ? 1 : 0) + name_len + 1);
+    if (!result) {
+        fprintf(stderr, "[!] Cannot allocate local path\n");
+        return NULL;
+    }
+    memcpy(result, requested, dir_len);
+    size_t offset = dir_len;
+    if (needs_separator) result[offset++] = '/';
+    memcpy(result + offset, name, name_len + 1);
+    return result;
 }
 
 typedef struct {
@@ -502,61 +549,80 @@ int main(int argc, char *argv[])
         bool is_mkdir = strcmp(argv[1], "mkdir") == 0;
         bool is_rm = strcmp(argv[1], "rm") == 0;
         bool is_upload = strcmp(argv[1], "upload") == 0;
+        bool is_download = strcmp(argv[1], "download") == 0;
 
-        int expected_argc = (is_ls) ? 3 : ((is_mkdir || is_rm) ? 3 : 4);
-        if (argc != expected_argc && !(is_ls && argc == 2)) {
+        int expected_argc = (is_ls || is_mkdir || is_rm) ? 3 : 4;
+        if (argc != expected_argc && !(is_ls && argc == 2) &&
+            !(is_download && argc == 3)) {
             if (is_ls) fprintf(stderr, "Usage: %s ls [phone_path]\n", argv[0]);
             else if (is_mkdir) fprintf(stderr, "Usage: %s mkdir <phone_path>\n", argv[0]);
             else if (is_rm) fprintf(stderr, "Usage: %s rm <phone_path>\n", argv[0]);
             else if (is_upload) fprintf(stderr, "Usage: %s upload <local_file> <phone_path>\n", argv[0]);
-            else fprintf(stderr, "Usage: %s download <phone_path> <local_file>\n", argv[0]);
+            else fprintf(stderr, "Usage: %s download <phone_path> [local_file_or_directory]\n", argv[0]);
             return 2;
         }
 
         const char *path = (argc >= 3) ? argv[2] : "E:";
-        if (bb5_usb_connect(&ctx) < 0) return 1;
+        char *download_path = is_download
+            ? resolve_local_download_path(argv[2], argc == 4 ? argv[3] : NULL)
+            : NULL;
+        if (is_download && !download_path) return 1;
+        if (bb5_usb_connect(&ctx) < 0) {
+            free(download_path);
+            return 1;
+        }
         int res;
         if (is_ls) res = bb5_obex_ls(&ctx, path);
         else if (is_mkdir) res = bb5_obex_mkdir(&ctx, argv[2]);
         else if (is_rm) res = bb5_obex_rm(&ctx, argv[2]);
         else if (is_upload) res = bb5_obex_push(&ctx, argv[2], argv[3]);
-        else res = bb5_obex_get_file(&ctx, argv[2], argv[3]);
+        else res = bb5_obex_get_file(&ctx, argv[2], download_path);
         bb5_usb_disconnect(&ctx);
+        free(download_path);
         return res;
     }
 
     /* Download a phone file over App TRK. */
     if (strcmp(argv[1], "cat") == 0 || strcmp(argv[1], "pull") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Usage: %s %s <remote_path> %s\n",
-                    argv[0], argv[1], strcmp(argv[1], "pull") == 0 ? "<local_path> " : "");
+        bool is_pull = strcmp(argv[1], "pull") == 0;
+        if (argc < 3 || (is_pull && argc > 4)) {
+            if (is_pull)
+                fprintf(stderr, "Usage: %s pull <remote_path> [local_file_or_directory]\n", argv[0]);
+            else
+                fprintf(stderr, "Usage: %s cat <remote_path>\n", argv[0]);
             return 1;
         }
 
         const char *remote_path = argv[2];
-        const char *local_path = (strcmp(argv[1], "cat") == 0) ? "-" : NULL;
-
-        if (strcmp(argv[1], "pull") == 0) {
-            if (argc < 4) {
-                fprintf(stderr, "Usage: %s pull <remote_path> <local_path>\n", argv[0]);
-                return 1;
+        const char *local_path = is_pull ? NULL : "-";
+        char *resolved_local_path = NULL;
+        if (is_pull) {
+            if (argc == 4 && strcmp(argv[3], "-") == 0) {
+                local_path = "-";
+            } else {
+                resolved_local_path = resolve_local_download_path(
+                    remote_path, argc == 4 ? argv[3] : NULL);
+                if (!resolved_local_path) return 1;
+                local_path = resolved_local_path;
             }
-            local_path = argv[3];
         }
 
         bb5_trk_t trk;
         if (bb5_trk_open(&trk, NULL, NULL) != 0) {
             fprintf(stderr, "[!] Failed to open TRK port\n");
+            free(resolved_local_path);
             return 1;
         }
         if (bb5_trk_connect(&trk) != 0) {
             fprintf(stderr, "[!] Failed to connect to TRK\n");
             bb5_trk_close(&trk);
+            free(resolved_local_path);
             return 1;
         }
 
         int res = bb5_trk_download_file(&trk, remote_path, local_path);
         bb5_trk_close(&trk);
+        free(resolved_local_path);
         return (res == 0) ? 0 : 1;
     }
 
