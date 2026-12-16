@@ -469,6 +469,56 @@ static void resize_rgba_bilinear(const uint8_t *src, int sw, int sh,
     }
 }
 
+static void resize_rgba_area(const uint8_t *src, int sw, int sh,
+                             uint8_t *dst, int dw, int dh) {
+    if (sw < dw || sh < dh) {
+        resize_rgba_bilinear(src, sw, sh, dst, dw, dh);
+        return;
+    }
+
+    for (int y = 0; y < dh; y++) {
+        int y0 = (int)((int64_t)y * sh / dh);
+        int y1 = (int)((int64_t)(y + 1) * sh / dh);
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > sh) y1 = sh;
+
+        for (int x = 0; x < dw; x++) {
+            int x0 = (int)((int64_t)x * sw / dw);
+            int x1 = (int)((int64_t)(x + 1) * sw / dw);
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x1 > sw) x1 = sw;
+
+            uint64_t sum_r = 0, sum_g = 0, sum_b = 0, sum_a = 0, count = 0;
+            for (int sy = y0; sy < y1; sy++) {
+                const uint8_t *row = src + (size_t)sy * (size_t)sw * 4;
+                for (int sx = x0; sx < x1; sx++) {
+                    const uint8_t *p = row + (size_t)sx * 4;
+                    uint64_t a = p[3];
+                    sum_a += a;
+                    sum_r += (uint64_t)p[0] * a;
+                    sum_g += (uint64_t)p[1] * a;
+                    sum_b += (uint64_t)p[2] * a;
+                    count++;
+                }
+            }
+
+            uint8_t *out = dst + ((size_t)y * (size_t)dw + (size_t)x) * 4;
+            if (count == 0) {
+                out[0] = out[1] = out[2] = out[3] = 0;
+                continue;
+            }
+            out[3] = (uint8_t)((sum_a + count / 2) / count);
+            if (sum_a > 0) {
+                out[0] = (uint8_t)((sum_r + sum_a / 2) / sum_a);
+                out[1] = (uint8_t)((sum_g + sum_a / 2) / sum_a);
+                out[2] = (uint8_t)((sum_b + sum_a / 2) / sum_a);
+            } else {
+                out[0] = out[1] = out[2] = 0;
+            }
+        }
+    }
+}
+
 /* Median-cut 28-color quantizer + greedy 2D rectangle merger -> SVG Tiny 1.1 */
 typedef struct {
     uint8_t r, g, b;
@@ -489,78 +539,108 @@ static int cmp_b(const void *a, const void *b) {
     return ((const qrgb_t *)a)->b - ((const qrgb_t *)b)->b;
 }
 
+static uint8_t rgb_max(const uint8_t *px) {
+    uint8_t mx = px[0];
+    if (px[1] > mx) mx = px[1];
+    if (px[2] > mx) mx = px[2];
+    return mx;
+}
+
 static bool generate_svg_from_rgba(const uint8_t *src, int sw, int sh,
                                    int size, int num_colors, sbuf_t *svg_out) {
-    uint8_t *img = malloc((size_t)size * (size_t)size * 4);
-    resize_rgba_bilinear(src, sw, sh, img, size, size);
-
-    bool *bg_mask = calloc((size_t)size * (size_t)size, sizeof(bool));
+    size_t npix = (size_t)sw * (size_t)sh;
+    uint8_t *src_work = malloc(npix * 4);
+    if (!src_work) return false;
+    memcpy(src_work, src, npix * 4);
 
     /* Check if image already has real transparency */
     bool has_alpha = false;
-    for (int i = 0; i < size * size; i++) {
-        if (img[i * 4 + 3] < 128) {
+    for (size_t i = 0; i < npix; i++) {
+        if (src_work[i * 4 + 3] < 128) {
             has_alpha = true;
             break;
         }
     }
 
-    if (has_alpha) {
-        for (int i = 0; i < size * size; i++) {
-            if (img[i * 4 + 3] < 128) bg_mask[i] = true;
-        }
-    } else {
-        /* Flood fill dark outer background from corners */
-        bool *visited = calloc((size_t)size * (size_t)size, sizeof(bool));
-        int *qr = malloc((size_t)size * (size_t)size * sizeof(int));
-        int *qc = malloc((size_t)size * (size_t)size * sizeof(int));
-        int qh = 0, qt = 0;
+    if (!has_alpha) {
+        /* Flood-fill outer dark background from image borders at full resolution */
+        bool *visited = calloc(npix, sizeof(bool));
+        uint32_t *queue = malloc(npix * sizeof(uint32_t));
+        size_t qh = 0, qt = 0;
 
-        int seeds[4][2] = { {0, 0}, {0, size - 1}, {size - 1, 0}, {size - 1, size - 1} };
-        for (int s = 0; s < 4; s++) {
-            int r = seeds[s][0], c = seeds[s][1];
-            int idx = r * size + c;
-            if (!visited[idx]) {
-                visited[idx] = true;
-                qr[qt] = r;
-                qc[qt] = c;
-                qt++;
+        if (visited && queue) {
+            for (int x = 0; x < sw; x++) {
+                int ys[2] = { 0, sh - 1 };
+                for (int k = 0; k < 2; k++) {
+                    size_t idx = (size_t)ys[k] * (size_t)sw + (size_t)x;
+                    if (!visited[idx] && rgb_max(&src_work[idx * 4]) < 25) {
+                        visited[idx] = true;
+                        src_work[idx * 4 + 3] = 0;
+                        queue[qt++] = (uint32_t)idx;
+                    }
+                }
             }
-        }
+            for (int y = 0; y < sh; y++) {
+                int xs[2] = { 0, sw - 1 };
+                for (int k = 0; k < 2; k++) {
+                    size_t idx = (size_t)y * (size_t)sw + (size_t)xs[k];
+                    if (!visited[idx] && rgb_max(&src_work[idx * 4]) < 25) {
+                        visited[idx] = true;
+                        src_work[idx * 4 + 3] = 0;
+                        queue[qt++] = (uint32_t)idx;
+                    }
+                }
+            }
 
-        const int dr[4] = { -1, 1, 0, 0 };
-        const int dc[4] = { 0, 0, -1, 1 };
-        while (qh < qt) {
-            int r = qr[qh], c = qc[qh];
-            qh++;
-            int idx = r * size + c;
-            uint8_t mx = img[idx * 4 + 0];
-            if (img[idx * 4 + 1] > mx) mx = img[idx * 4 + 1];
-            if (img[idx * 4 + 2] > mx) mx = img[idx * 4 + 2];
-            if (mx < 25) {
-                bg_mask[idx] = true;
-                for (int d = 0; d < 4; d++) {
-                    int nr = r + dr[d], nc = c + dc[d];
-                    if (nr >= 0 && nr < size && nc >= 0 && nc < size) {
-                        int nidx = nr * size + nc;
-                        if (!visited[nidx]) {
-                            visited[nidx] = true;
-                            uint8_t nmx = img[nidx * 4 + 0];
-                            if (img[nidx * 4 + 1] > nmx) nmx = img[nidx * 4 + 1];
-                            if (img[nidx * 4 + 2] > nmx) nmx = img[nidx * 4 + 2];
-                            if (nmx < 25) {
-                                qr[qt] = nr;
-                                qc[qt] = nc;
-                                qt++;
-                            }
-                        }
+            while (qh < qt) {
+                uint32_t cur = queue[qh++];
+                int r = (int)(cur / (uint32_t)sw);
+                int c = (int)(cur % (uint32_t)sw);
+                if (r > 0) {
+                    size_t nidx = cur - (size_t)sw;
+                    if (!visited[nidx] && rgb_max(&src_work[nidx * 4]) < 25) {
+                        visited[nidx] = true;
+                        src_work[nidx * 4 + 3] = 0;
+                        queue[qt++] = (uint32_t)nidx;
+                    }
+                }
+                if (r + 1 < sh) {
+                    size_t nidx = cur + (size_t)sw;
+                    if (!visited[nidx] && rgb_max(&src_work[nidx * 4]) < 25) {
+                        visited[nidx] = true;
+                        src_work[nidx * 4 + 3] = 0;
+                        queue[qt++] = (uint32_t)nidx;
+                    }
+                }
+                if (c > 0) {
+                    size_t nidx = cur - 1;
+                    if (!visited[nidx] && rgb_max(&src_work[nidx * 4]) < 25) {
+                        visited[nidx] = true;
+                        src_work[nidx * 4 + 3] = 0;
+                        queue[qt++] = (uint32_t)nidx;
+                    }
+                }
+                if (c + 1 < sw) {
+                    size_t nidx = cur + 1;
+                    if (!visited[nidx] && rgb_max(&src_work[nidx * 4]) < 25) {
+                        visited[nidx] = true;
+                        src_work[nidx * 4 + 3] = 0;
+                        queue[qt++] = (uint32_t)nidx;
                     }
                 }
             }
         }
         free(visited);
-        free(qr);
-        free(qc);
+        free(queue);
+    }
+
+    uint8_t *img = malloc((size_t)size * (size_t)size * 4);
+    resize_rgba_area(src_work, sw, sh, img, size, size);
+    free(src_work);
+
+    bool *bg_mask = calloc((size_t)size * (size_t)size, sizeof(bool));
+    for (int i = 0; i < size * size; i++) {
+        if (img[i * 4 + 3] < 128) bg_mask[i] = true;
     }
 
     /* Collect foreground pixels for median-cut quantization */

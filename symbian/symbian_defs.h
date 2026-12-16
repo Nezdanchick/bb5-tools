@@ -164,6 +164,8 @@ public:
 
 class User {
 public:
+    static TAny* Alloc(TInt aSize);
+    static void Free(TAny* aCell);
     static void CommandLine(TDes16& aDes);
     static TInt CommandLineLength();
     static void InfoPrint(const TDesC16& aDes);
