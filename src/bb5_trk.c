@@ -792,12 +792,19 @@ static int trk_extract_buffered(bb5_trk_t *trk, uint8_t *out, size_t out_cap)
     }
 }
 
+static int64_t trk_monotonic_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 int bb5_trk_recv_packet(bb5_trk_t *trk, uint8_t *out_payload, size_t max_len, int timeout_ms)
 {
     if (!trk || !out_payload || !max_len || trk->transport != TRK_TRANSPORT_TTY || trk->tty_fd < 0)
         return -1;
-    int elapsed = 0;
-    while ((timeout_ms < 0 || elapsed < timeout_ms) && g_trk_running) {
+    const int64_t deadline = trk_monotonic_ms() + timeout_ms;
+    while (g_trk_running) {
         int packet_len = trk_extract_buffered(trk, out_payload, max_len);
         if (packet_len > 0) {
             /* Debug RX hex dump for decoded payload */
@@ -811,13 +818,14 @@ int bb5_trk_recv_packet(bb5_trk_t *trk, uint8_t *out_payload, size_t max_len, in
         if (trk->rx_len == sizeof(trk->rx_buf)) {
             memmove(trk->rx_buf, trk->rx_buf + 1, --trk->rx_len);
         }
-        int wait_ms = timeout_ms < 0 ? 100 : timeout_ms - elapsed;
+        int wait_ms = timeout_ms < 0 ? 100 : (int)(deadline - trk_monotonic_ms());
+        if (wait_ms <= 0) break;
         if (wait_ms > 50) wait_ms = 50;
         fd_set fds; FD_ZERO(&fds); FD_SET(trk->tty_fd, &fds);
         struct timeval tv = { .tv_sec = wait_ms / 1000, .tv_usec = (wait_ms % 1000) * 1000 };
         int sel = select(trk->tty_fd + 1, &fds, NULL, NULL, &tv);
-        if (sel < 0) { if (errno == EINTR) continue; return -1; }
-        if (sel == 0) { if (timeout_ms >= 0) elapsed += wait_ms; continue; }
+        if (sel < 0) { if (errno == EINTR) continue; return -2; }
+        if (sel == 0) continue;
         ssize_t n = read(trk->tty_fd, trk->rx_buf + trk->rx_len,
                          sizeof(trk->rx_buf) - trk->rx_len);
         if (n > 0) {
@@ -825,8 +833,8 @@ int bb5_trk_recv_packet(bb5_trk_t *trk, uint8_t *out_payload, size_t max_len, in
                 trk_hexdump_raw("RX-WIRE", trk->rx_buf + trk->rx_len, (size_t)n);
             }
             trk->rx_len += (size_t)n;
-        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-            return -1;
+        } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            return -2; /* transport closed or failed */
         }
     }
     return -1;
@@ -841,6 +849,7 @@ static int trk_recv_response(bb5_trk_t *trk, uint8_t token, uint8_t *resp,
     while ((remaining > 0 || timeout_ms < 0) && g_trk_running) {
         int wait_ms = timeout_ms < 0 ? 100 : (remaining > 100 ? 100 : remaining);
         int len = bb5_trk_recv_packet(trk, resp, resp_cap, wait_ms);
+        if (len == -2) return -2;
         if (timeout_ms >= 0) remaining -= wait_ms;
         if (len < 2) continue;
         /* Match Qt's queue: any parsed response carrying this token releases
@@ -1397,9 +1406,53 @@ int bb5_trk_remote_file_exists(bb5_trk_t *trk, const char *remote_path)
     return 1;
 }
 
+/* Large SISX packages may keep SWInstall busy for minutes after upload.
+ * Notifications can consume a receive slice early, so use elapsed wall time. */
+#define SWINSTALL_TIMEOUT_MS 180000
+
+static int trk_wait_install(bb5_trk_t *trk, uint8_t token, uint8_t *resp,
+                            size_t cap, int timeout_ms)
+{
+    const int64_t start = trk_monotonic_ms();
+    int next_update = 15000;
+    printf("[*] Awaiting Symbian SWInstall completion (up to %d s)...\n", timeout_ms / 1000);
+    fflush(stdout);
+    while (g_trk_running) {
+        int elapsed = (int)(trk_monotonic_ms() - start);
+        int left = timeout_ms - elapsed;
+        if (left <= 0) {
+            fprintf(stderr, "[!] No SWInstall reply after %d s. Installation may still be running.\n",
+                    timeout_ms / 1000);
+            return -1;
+        }
+        if (elapsed >= next_update) {
+            printf("[*] Still waiting for SWInstall (%d/%d s)...\n", elapsed / 1000, timeout_ms / 1000);
+            fflush(stdout);
+            next_update += 15000;
+        }
+        int len = trk_recv_response(trk, token, resp, cap, left < 1000 ? left : 1000);
+        if (len == -2) {
+            fprintf(stderr, "[!] TRK connection lost while waiting for SWInstall.\n");
+            return -1;
+        }
+        if (len < 2 || resp[1] != token) continue;
+        if (resp[0] == TRK_CMD_REPLY_NAK) {
+            fprintf(stderr, "[!] TRK rejected the installation request (NAK).\n");
+            return -1;
+        }
+        if (resp[0] != TRK_CMD_REPLY_ACK) continue;
+        if (len < 3) {
+            fprintf(stderr, "[!] Incomplete SWInstall reply.\n");
+            return -1;
+        }
+        return len;
+    }
+    return -1;
+}
+
 /*
  * Installs a SIS/SISX package silently on phone via TRK
- * (Uploads to C:\data\testtemp.sis then executes TrkInstallFile 0x4D).
+ * (Stages local packages on the selected drive before TrkInstallFile 0x4D).
  */
 int bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path, char target_drive)
 {
@@ -1428,18 +1481,11 @@ int bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path, char target_drive)
             return -1;
         }
 
-        /* Always try standard staging location c:\data\testtemp.sis first (matches Qt Creator) */
-        remote_temp = "c:\\data\\testtemp.sis";
+        remote_temp = drv == 'E' ? "E:\\testtemp.sis" : "C:\\data\\testtemp.sis";
         if (bb5_trk_upload_file(trk, resolved, remote_temp) < 0) {
-            printf("[*] 'c:\\data\\testtemp.sis' upload failed; trying 'e:\\testtemp.sis' (MicroSD)...\n");
-            remote_temp = "e:\\testtemp.sis";
-            if (bb5_trk_upload_file(trk, resolved, remote_temp) < 0) {
-                fprintf(stderr,
-                        "[i] Upload failed for both C: and E:. If the reply above says\n"
-                        "    'no response (timeout or link dropped)', the TRK USB link is unstable.\n"
-                        "    Reconnect the phone, reopen App TRK and press Options > Connect, then retry.\n");
-                return -1;
-            }
+            fprintf(stderr, "[!] Failed to upload package to '%s'. Installation cancelled.\n",
+                    remote_temp);
+            return -1;
         }
     }
 
@@ -1466,14 +1512,9 @@ int bb5_trk_install_sis(bb5_trk_t *trk, const char *sis_path, char target_drive)
     }
     uint8_t install_token = pkt[1];
 
-    /* Installation may take several seconds (SWInstall engine unpacking) */
     uint8_t resp[TRK_MAX_PAYLOAD];
-    printf("[*] Awaiting Symbian SWInstall daemon completion...\n");
-    int len = trk_recv_response(trk, install_token, resp, sizeof(resp), 30000);
-    if (len < 3 || resp[0] != TRK_CMD_REPLY_ACK) {
-        fprintf(stderr, "[!] Installation timed out or invalid response.\n");
-        return -1;
-    }
+    int len = trk_wait_install(trk, install_token, resp, sizeof(resp), SWINSTALL_TIMEOUT_MS);
+    if (len < 0) return -1;
 
     if (resp[2] != TRK_ERR_NONE) {
         fprintf(stderr, "[!] Installation error from Symbian SWInstall: 0x%02X (%s)",

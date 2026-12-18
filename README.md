@@ -33,6 +33,14 @@ sudo make install
 man bb5
 ```
 
+For local packages, `install` and `reinstall` upload to `E:\testtemp.sis`
+by default or with `--drive E`. With `--drive C` they use `C:\data\testtemp.sis`.
+If the upload fails, the command stops without trying another drive.
+
+After upload, `install` and `reinstall` wait up to 180 seconds for SWInstall
+and report elapsed time every 15 seconds. A timeout leaves the installation
+status unknown. The phone may still be unpacking the package.
+
 The `ls`, `mkdir`, `rm`, `upload`, and `download` commands use OBEX and may
 interrupt an active App TRK connection.
 
